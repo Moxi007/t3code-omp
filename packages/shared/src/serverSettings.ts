@@ -65,6 +65,7 @@ const TEXT_GENERATION_FALLBACK_DRIVERS = [
   "cursor",
   "muse",
   "pi",
+  "ohMyPi",
   "opencode",
   "githubCopilot",
   "antigravity",

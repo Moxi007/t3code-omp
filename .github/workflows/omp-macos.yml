@@ -1,0 +1,61 @@
+name: Oh My Pi macOS ARM64
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [stable]
+
+permissions:
+  contents: read
+
+jobs:
+  dmg:
+    runs-on: blacksmith-12vcpu-macos-26
+    timeout-minutes: 45
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      T3CODE_DESKTOP_SIGNED: "false"
+      T3CODE_TELEMETRY_ENABLED: "false"
+      NODE_OPTIONS: "--max-old-space-size=6144"
+    steps:
+      # This public tree contains gitlinks without submodule declarations under .repos.
+      - name: Check out the requested revision
+        run: |
+          git init .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(uname -m)" = arm64
+      - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        with:
+          node-version-file: package.json
+          run-install: false
+      - name: Install desktop dependencies
+        run: |
+          rustup target add aarch64-apple-darwin
+          vp install --frozen-lockfile --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
+      - name: Package the stable desktop app
+        run: |
+          version=0.1.18
+          # Match the tagged version across the client, server and desktop manifests.
+          node scripts/update-release-package-versions.ts "$version"
+          vp test run packages/provider-omp packages/provider-core/src/server/orchestrationInstructions.test.ts
+          vp run dist:desktop:dmg:arm64 --build-version "$version" --verbose
+      - name: Verify disk image
+        run: |
+          cd release
+          hdiutil verify ./*.dmg
+          shasum -a 256 *.dmg > SHA256SUMS
+          git rev-parse HEAD > REVISION
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: t3code-omp-macos-arm64
+          path: |
+            release/*.dmg
+            release/SHA256SUMS
+            release/REVISION
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
