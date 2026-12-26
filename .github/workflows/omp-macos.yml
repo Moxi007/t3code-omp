@@ -2,19 +2,26 @@ name: Oh My Pi macOS ARM64
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
+    inputs:
+      version:
+        description: "Release version (x.y.z). Leave empty to bump the latest omp-v* release."
+        required: false
+        type: string
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: oh-my-pi-macos-release
+  cancel-in-progress: false
 
 jobs:
-  dmg:
+  release:
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
-      CSC_IDENTITY_AUTO_DISCOVERY: "false"
-      T3CODE_DESKTOP_SIGNED: "false"
+      T3CODE_DESKTOP_SIGNED: "true"
+      T3CODE_MACOS_DISABLE_PASSKEYS: "1"
       T3CODE_TELEMETRY_ENABLED: "false"
       NODE_OPTIONS: "--max-old-space-size=6144"
     steps:
@@ -36,26 +43,143 @@ jobs:
         run: |
           rustup target add aarch64-apple-darwin
           vp install --frozen-lockfile --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/mobile... --filter=@t3tools/scripts...
-      - name: Package the stable desktop app
+      - name: Resolve release version
+        id: version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          version=0.1.18
-          # Match the tagged version across the client, server and desktop manifests.
+          set -euo pipefail
+          version="$(printf '%s' "$INPUT_VERSION" | sed 's/^omp-v//; s/^v//')"
+          latest="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName' | sed -n 's/^omp-v//p' | sort -V | tail -n 1)"
+          if [[ -z "$version" ]]; then
+            base="${latest:-$(node -p "require('./apps/desktop/package.json').version")}"
+            version="$(node -e 'const [major, minor, patch] = process.argv[1].split(".").map(Number); if (![major, minor, patch].every(Number.isInteger)) process.exit(1); console.log(`${major}.${minor}.${patch + 1}`)' "$base")"
+          fi
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid version '$version'; expected x.y.z" >&2
+            exit 1
+          fi
+          if [[ -n "$latest" ]] && { [[ "$version" == "$latest" ]] || [[ "$(printf '%s\n%s\n' "$latest" "$version" | sort -V | head -n 1)" == "$version" ]]; }; then
+            echo "::error::Version $version is not newer than published release $latest" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=omp-v$version" >> "$GITHUB_OUTPUT"
+          echo "Resolved Oh My Pi release $version (omp-v$version)"
+      - name: Prepare signing credentials
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in CSC_LINK CSC_KEY_PASSWORD APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing $name repository secret" >&2
+              exit 1
+            fi
+          done
+          key_path="$RUNNER_TEMP/AuthKey.p8"
+          (umask 077 && printf '%s' "$APPLE_API_KEY" > "$key_path")
+      - name: Package the signed and notarized desktop app
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ runner.temp }}/AuthKey.p8
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          version="${{ steps.version.outputs.version }}"
           node scripts/update-release-package-versions.ts "$version"
-          vp test run packages/provider-omp packages/provider-core/src/server/orchestrationInstructions.test.ts
-          vp run dist:desktop:dmg:arm64 --build-version "$version" --verbose
-      - name: Verify disk image
+          vp test run packages/provider-omp packages/provider-core/src/server/orchestrationInstructions.test.ts scripts/build-desktop-artifact.test.ts
+          vp run dist:desktop:artifact --platform mac --target dmg --arch arm64 --build-version "$version" --signed --verbose
+      - name: Verify signature, notarization and updater manifest
+        shell: bash
         run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+          dmg="$(find release -maxdepth 1 -name '*.dmg' -print -quit)"
+          test -n "$dmg"
+          mount_dir="$RUNNER_TEMP/omp-dmg-mount"
+          mkdir -p "$mount_dir"
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount_dir" >/dev/null
+          trap 'hdiutil detach "$mount_dir" >/dev/null 2>&1 || true' EXIT
+          app="$(find "$mount_dir" -maxdepth 1 -name '*.app' -print -quit)"
+          test -n "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv --verbose=4 "$app" >"$RUNNER_TEMP/omp-codesign.txt" 2>&1
+          grep -q '^Authority=Developer ID Application:' "$RUNNER_TEMP/omp-codesign.txt"
+          spctl --assess --type execute --verbose=4 "$app"
+          xcrun stapler validate "$app"
+          hdiutil verify "$dmg"
+          test -s release/latest-mac.yml
+          grep -q "version: $version" release/latest-mac.yml
+          mkdir -p release-assets
           cd release
-          hdiutil verify ./*.dmg
-          shasum -a 256 *.dmg > SHA256SUMS
-          git rev-parse HEAD > REVISION
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          shasum -a 256 T3-Code-*.dmg T3-Code-*.zip > SHA256SUMS
+          cp T3-Code-*.dmg T3-Code-*.dmg.blockmap T3-Code-*.zip T3-Code-*.zip.blockmap latest-mac.yml SHA256SUMS ../release-assets/
+          cat ../release-assets/latest-mac.yml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd7 # v7.0.2
         with:
-          name: t3code-omp-macos-arm64
+          name: oh-my-pi-macos-arm64
           path: |
-            release/*.dmg
-            release/SHA256SUMS
-            release/REVISION
+            release-assets/*.dmg
+            release-assets/*.zip
+            release-assets/*.blockmap
+            release-assets/latest-mac.yml
+            release-assets/SHA256SUMS
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+      - name: Write release notes
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cat > release-notes.md <<EOF
+          Oh My Pi macOS ARM64 build ${RELEASE_VERSION} from \`${GITHUB_SHA}\`.
+
+          - Signed with Developer ID and notarized by Apple.
+          - Installed apps check this release through the built-in updater.
+          EOF
+      - name: Publish release
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_CHANNEL: stable
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_REF: ${{ github.sha }}
+          IS_PRERELEASE: "false"
+          FILES: |
+            release-assets/T3-Code-*.dmg
+            release-assets/T3-Code-*.dmg.blockmap
+            release-assets/T3-Code-*.zip
+            release-assets/T3-Code-*.zip.blockmap
+            release-assets/latest-mac.yml
+            release-assets/SHA256SUMS
+        with:
+          script: |
+            const { publishRelease } = require('./.github/scripts/publish-release.cjs');
+            await publishRelease({
+              github,
+              context,
+              core,
+              token: process.env.GH_TOKEN,
+              release: {
+                channel: process.env.RELEASE_CHANNEL,
+                tag: process.env.RELEASE_TAG,
+                target: process.env.RELEASE_REF,
+                name: `T3 Code (Oh My Pi) ${process.env.RELEASE_VERSION}`,
+                notesFile: 'release-notes.md',
+                previousTag: '',
+                isPrerelease: process.env.IS_PRERELEASE === 'true',
+                files: process.env.FILES.split('\n').filter(Boolean),
+              },
+            });
