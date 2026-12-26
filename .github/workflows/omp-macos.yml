@@ -2,11 +2,6 @@ name: Oh My Pi macOS ARM64
 
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Release version (x.y.z). Leave empty to bump the latest omp-v* release."
-        required: false
-        type: string
 
 permissions:
   contents: write
@@ -46,28 +41,16 @@ jobs:
       - name: Resolve release version
         id: version
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          version="$(printf '%s' "$INPUT_VERSION" | sed 's/^omp-v//; s/^v//')"
-          latest="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName' | sed -n 's/^omp-v//p' | sort -V | tail -n 1)"
-          if [[ -z "$version" ]]; then
-            base="${latest:-$(node -p "require('./apps/desktop/package.json').version")}"
-            version="$(node -e 'const [major, minor, patch] = process.argv[1].split(".").map(Number); if (![major, minor, patch].every(Number.isInteger)) process.exit(1); console.log(`${major}.${minor}.${patch + 1}`)' "$base")"
-          fi
+          version="$(node -p "require('./apps/desktop/package.json').version")"
           if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Invalid version '$version'; expected x.y.z" >&2
-            exit 1
-          fi
-          if [[ -n "$latest" ]] && { [[ "$version" == "$latest" ]] || [[ "$(printf '%s\n%s\n' "$latest" "$version" | sort -V | head -n 1)" == "$version" ]]; }; then
-            echo "::error::Version $version is not newer than published release $latest" >&2
+            echo "::error::Invalid desktop package version '$version'; expected x.y.z" >&2
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=omp-v$version" >> "$GITHUB_OUTPUT"
-          echo "Resolved Oh My Pi release $version (omp-v$version)"
+          echo "Resolved Oh My Pi release $version from apps/desktop/package.json"
       - name: Prepare signing credentials
         env:
           CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -96,7 +79,6 @@ jobs:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
           version="${{ steps.version.outputs.version }}"
-          node scripts/update-release-package-versions.ts "$version"
           vp test run packages/provider-omp packages/provider-core/src/server/orchestrationInstructions.test.ts scripts/build-desktop-artifact.test.ts
           vp run dist:desktop:artifact --platform mac --target dmg --arch arm64 --build-version "$version" --signed --verbose
       - name: Verify signature, notarization and updater manifest
