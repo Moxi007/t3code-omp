@@ -32,6 +32,10 @@ const Command = Schema.Struct({
   description: Schema.optional(Schema.NullOr(Schema.String)),
   input: Schema.optional(Schema.NullOr(Schema.Struct({ hint: Schema.String }))),
 });
+const decodeCommands = Schema.decodeUnknownOption(Schema.Array(Command));
+export function readOmpCommands(input: unknown) {
+  return Option.getOrUndefined(Option.map(decodeCommands(input), commandsFromOmp));
+}
 const Models = Schema.Struct({ models: Schema.Array(Schema.Unknown) });
 const decodeModels = Schema.decodeUnknownOption(Schema.fromJsonString(Models));
 const decodeModel = Schema.decodeUnknownOption(
@@ -71,7 +75,11 @@ const decodeFrame = Schema.decodeUnknownOption(
     ]),
   ),
 );
-export function commandsFromOmp(entries: readonly (typeof Command.Type)[]) {
+export interface OmpCommands {
+  readonly slashCommands: ServerProviderSlashCommand[];
+  readonly skills: ServerProviderSkill[];
+}
+export function commandsFromOmp(entries: readonly (typeof Command.Type)[]): OmpCommands {
   const slashCommands: ServerProviderSlashCommand[] = [];
   const skills: ServerProviderSkill[] = [];
   const seen = new Set<string>();
@@ -89,7 +97,7 @@ export function commandsFromOmp(entries: readonly (typeof Command.Type)[]) {
           ...details,
           enabled: true,
           scope: "agent",
-          path: "acp://skill/" + encodeURIComponent(skill),
+          path: "omp://skill/" + encodeURIComponent(skill),
         });
     } else {
       const hint = entry.input?.hint.trim().slice(0, 1024);
@@ -209,6 +217,8 @@ export const probeOmpState = Effect.fn("Omp.state")(function* (
     [
       "--mode",
       "rpc",
+      "--cwd",
+      cwd,
       "--no-session",
       "--no-tools",
       "--no-extensions",
@@ -248,16 +258,25 @@ export function ompSnapshot(
         displayName: "Oh My Pi",
         showInteractionModeToggle: false,
         reportsContextWindow: true,
+        supportsConversationRollback: true,
         supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
       },
       enabled: settings.enabled,
       checkedAt,
-      probe,
+      probe: {
+        ...probe,
+        auth:
+          probe.auth.status === "authenticated" ? { ...probe.auth, canLogout: true } : probe.auth,
+      },
       models: providerModelsFromSettings(models, settings.customModels, null),
       ...commands,
     }),
+    setup: {
+      canAuthenticate: probe.installed && settings.enabled,
+      canInstall: false,
+    },
     ...(probe.installed && settings.enabled
-      ? { nativeSessions: { canList: true, canLoad: true, canResume: true, canDelete: false } }
+      ? { nativeSessions: { canList: true, canLoad: true, canResume: true, canDelete: true } }
       : {}),
   };
 }

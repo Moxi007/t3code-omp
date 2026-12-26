@@ -1,9 +1,10 @@
 import type { AcpRegistrySearchAgent } from "@t3tools/contracts/acpRegistry";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import "../../index.css";
 import { act, render } from "../../../test/render";
 
 const actions = vi.hoisted(() => ({
@@ -162,6 +163,35 @@ describe("AddProviderInstanceDialog environment routing", () => {
     await click("Advanced");
     expect(input("#add-provider-instance-id").value).toBe("ohMyPi");
   });
+
+  it.each([1280, 390])(
+    "saves the custom Oh My Pi binary without a transport choice at %ipx",
+    async (width) => {
+      setup();
+      const previous = { width: window.innerWidth, height: window.innerHeight };
+      await using _viewport = {
+        [Symbol.asyncDispose]: () => page.viewport(previous.width, previous.height),
+      };
+      await page.viewport(width, 844);
+      await using _screen = await render(dialog());
+      await choose("Oh My Pi");
+      await click("Next");
+      await click("Advanced");
+      expect(document.querySelector('[aria-label="Connection"]')).toBeNull();
+      const binary = page.getByRole("textbox", { name: "Binary path" });
+      await binary.fill("/opt/local/bin/omp");
+      await userEvent.tab();
+      await click("Add provider");
+      expect(settingsHooks.mutate).toHaveBeenCalledWith({
+        operation: "create",
+        instanceId: "ohMyPi",
+        instance: expect.objectContaining({
+          driver: "ohMyPi",
+          config: { binaryPath: "/opt/local/bin/omp" },
+        }),
+      });
+    },
+  );
 
   it("chooses an unused identity for another account without replacing configured instances", async () => {
     setup();

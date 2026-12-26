@@ -1,4 +1,6 @@
+import { AcpRegistryOperationError } from "@t3tools/contracts/acpRegistry";
 import { type ServerProvider } from "@t3tools/contracts/server";
+import { withUsageAccess } from "@t3tools/provider-core/server/usageLimits";
 import { OmpSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
@@ -23,15 +25,8 @@ import {
   makeProviderSnapshotSettingsSource,
   type ProviderSnapshotSettings,
 } from "@t3tools/provider-core/server/snapshotSettings";
-import {
-  makeLazyProviderAdapter,
-  makeLazyProviderTextGeneration,
-} from "@t3tools/provider-core/server/lazyAdapter";
-import { acpSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import type * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
-import type * as AcpRegistrySupport from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as DateTime from "effect/DateTime";
@@ -40,10 +35,14 @@ import {
   OMP_PROVIDER as DRIVER_KIND,
   ompSnapshot,
   probeOmpState,
-  type commandsFromOmp,
+  type OmpCommands,
 } from "./status.ts";
-import { makeOmpSessions, ompLocalInput } from "./sessions.ts";
-import { ompUsageReader } from "./usage.ts";
+import { makeOmpAuth } from "./auth.ts";
+import { makeOmpSessions } from "./sessions.ts";
+import { makeOmpTextGeneration } from "./generation.ts";
+import { makeOmpRpcAdapter } from "./rpcAdapter.ts";
+import { ompAgentDirectory, ompUsageReader } from "./usage.ts";
+import { readOmpUsageLimits } from "./usageLimits.ts";
 
 const decodeSettings = Schema.decodeSync(OmpSettings);
 const maintenance = makeManualOnlyProviderMaintenanceCapabilities({
@@ -57,9 +56,7 @@ export type OmpDriverEnv =
   | SecureRandom.SecureRandom
   | ChildProcessSpawner.ChildProcessSpawner
   | IdAllocator.IdAllocatorV2
-  | McpProviderSessions.McpProviderSessions
-  | ProviderEventLoggers.ProviderEventLoggers
-  | AcpRegistrySupport.AcpRegistryCatalog;
+  | McpProviderSessions.McpProviderSessions;
 
 export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
   driverKind: DRIVER_KIND,
@@ -73,6 +70,7 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
     accentColor,
     environment,
     enabled,
+    usageAccess = Effect.succeed(false),
     config,
   }) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -97,9 +95,22 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
     const path = yield* Path.Path;
     const host = yield* ProviderHost.ProviderHost;
     const probeDir = path.join(host.paths.providerStatusCacheDir, "omp-status-probe");
-    const catalogs = new Map<string, ReturnType<typeof commandsFromOmp>>();
+    yield* fs.makeDirectory(probeDir, { recursive: true }).pipe(Effect.ignore);
+    const catalogs = new Map<string, OmpCommands>();
     const windows = new Map<string, number>();
     const source = yield* makeProviderSnapshotSettingsSource(settings);
+    const checkUsageLimits = withUsageAccess(
+      usageAccess,
+      readOmpUsageLimits({
+        binaryPath: settings.binaryPath,
+        enabled,
+        environment: processEnv,
+        cwd: probeDir,
+      }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(FileSystem.FileSystem, fs),
+      ),
+    );
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<OmpSettings>>({
       resolveMaintenance: () => Effect.succeed(maintenance),
       getSettings: source.getSettings,
@@ -118,14 +129,21 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
             ),
           ),
         ),
-      checkProvider: fs
-        .makeDirectory(probeDir, { recursive: true })
-        .pipe(
-          Effect.ignore,
-          Effect.andThen(checkOmpStatus(settings, processEnv, probeDir, windows)),
-          Effect.map(stamp),
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      checkProvider: fs.makeDirectory(probeDir, { recursive: true }).pipe(
+        Effect.ignore,
+        Effect.andThen(checkOmpStatus(settings, processEnv, probeDir, windows)),
+        Effect.filterOrElse(
+          (provider) =>
+            !(provider.enabled && provider.installed && provider.auth.status !== "unauthenticated"),
+          (provider) =>
+            checkUsageLimits.pipe(Effect.map((usageLimits) => ({ ...provider, usageLimits }))),
         ),
+        Effect.map(stamp),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      ),
+      checkUsageLimits,
+      refreshUsageOnInterval: checkUsageLimits,
+      recoverUsageOnInterval: true,
     }).pipe(
       Effect.mapError(
         (cause) =>
@@ -137,22 +155,24 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
           }),
       ),
     );
-    const orchestrationAdapter = yield* makeLazyProviderAdapter({
+    const agentDir = yield* ompAgentDirectory(processEnv);
+    const auth = yield* makeOmpAuth({
       instanceId,
-      driver: DRIVER_KIND,
-      planSelectionTransition: (transition) => Effect.succeed(acpSelectionTransition(transition)),
-      loadModule: () => import("./adapter.ts"),
-      create: ({ makeOmpAdapter }) =>
-        makeOmpAdapter({ instanceId, settings, environment: processEnv, windows, catalogs }),
+      enabled,
+      binaryPath: settings.binaryPath,
+      environment: processEnv,
+      cwd: probeDir,
+      agentDir,
+      onChanged: snapshot.refresh.pipe(Effect.asVoid, Effect.ignore),
     });
-    const textGeneration = yield* makeLazyProviderTextGeneration({
-      driver: DRIVER_KIND,
-      load: Effect.promise(() => import("@t3tools/provider-acp-registry/server/local")).pipe(
-        Effect.flatMap(({ makeAcpRegistryTextGeneration }) =>
-          makeAcpRegistryTextGeneration(ompLocalInput(instanceId, settings, processEnv, true)),
-        ),
-      ),
+    const orchestrationAdapter = yield* makeOmpRpcAdapter({
+      instanceId,
+      settings,
+      environment: processEnv,
+      windows,
+      catalogs,
     });
+    const textGeneration = yield* makeOmpTextGeneration(settings, processEnv);
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -163,7 +183,22 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
       snapshot,
       orchestrationAdapter,
       textGeneration,
-      acpSessionManagement: yield* makeOmpSessions(ompLocalInput(instanceId, settings, processEnv)),
+      investigatesCheckout: true,
+      auth,
+      acpSessionManagement: yield* makeOmpSessions(processEnv, {
+        logout: () =>
+          auth.logout(Effect.void).pipe(
+            Effect.asVoid,
+            Effect.mapError(
+              (cause) =>
+                new AcpRegistryOperationError({
+                  reason: "logout_failed",
+                  message: cause.detail,
+                  cause,
+                }),
+            ),
+          ),
+      }),
       invalidateCaches: Effect.sync(() => catalogs.clear()),
       snapshotForCwd: Effect.fn("Omp.workspace")(function* (cwd: string) {
         const machine: ServerProvider = yield* snapshot.getSnapshot;

@@ -104,6 +104,7 @@ export function usageAccessReadsLabel(driver: string, resolve: M = mSource): str
     case "claudeAgent":
     case "grok":
     case "antigravity":
+    case "ohMyPi":
       return resolve(msg("Session history and sign-in"));
     case "opencode":
       return resolve(msg("Usage database and Go key"));
@@ -120,6 +121,7 @@ export function usageAccessReadsSentence(driver: string, resolve: M = mSource): 
     case "claudeAgent":
     case "grok":
     case "antigravity":
+    case "ohMyPi":
       return resolve(msg("Counts its session history, and uses its sign-in to check limits."));
     case "opencode":
       return resolve(msg("Counts its usage history, and uses its Go key to check limits."));
@@ -129,7 +131,6 @@ export function usageAccessReadsSentence(driver: string, resolve: M = mSource): 
     case "pi":
     case "muse":
     case "githubCopilot":
-    case "ohMyPi":
       return resolve(msg("Counts its session history on your Usage page."));
     default:
       return null;
