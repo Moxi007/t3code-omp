@@ -143,6 +143,7 @@ describe("DesktopLifecycle", () => {
           yield* lifecycle.register(Effect.succeed(true));
 
           appListeners.get("before-quit-for-update")?.();
+          assert.isTrue(windowsDestroyed);
           yield* Effect.yieldNow;
 
           let prevented = false;
