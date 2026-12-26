@@ -122,3 +122,34 @@ test("build and publish restore the tested merge, keeping OMP, fork workflows an
     new RegExp(`Candidate: ${outputs.SHA}`),
   );
 });
+
+test("republish mode allows overwriting an existing tag on main without advancing stable", (t) => {
+  const { remote, git, step, env } = fixture(t);
+  const stableBefore = remote("rev-parse", "stable");
+  const mainSha = remote("rev-parse", "main");
+  const mainVersion = JSON.parse(remote("show", "main:apps/desktop/package.json")).version;
+  fs.writeFileSync(env.GITHUB_OUTPUT, "");
+  step("republish-main", ["prepare", `omp-v${mainVersion}`, ""], {
+    MODE: "republish",
+    GITHUB_REF_NAME: "main",
+    GITHUB_SHA: mainSha,
+  });
+  const lines = fs.readFileSync(env.GITHUB_OUTPUT, "utf8").split("\n").filter(Boolean);
+  const out = Object.fromEntries(lines.map((line) => line.split("=")));
+  assert.equal(out.branch, "main");
+  assert.equal(out.base, mainSha);
+  assert.equal(out.sha, mainSha);
+  assert.equal(out.version, mainVersion);
+  assert.equal(out.tag, `omp-v${mainVersion}`);
+  assert.equal(out.overwrite, "true");
+  assert.equal(remote("rev-parse", "stable"), stableBefore);
+  assert.throws(
+    () =>
+      step("republish-other", ["prepare", `omp-v${mainVersion}`, ""], {
+        MODE: "republish",
+        GITHUB_REF_NAME: "feature",
+        GITHUB_SHA: git("rev-parse", "main"),
+      }),
+    /Republish mode is allowed only on main or stable/,
+  );
+});

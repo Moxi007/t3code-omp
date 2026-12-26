@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Sync stable, check without writing, or publish the selected branch"
+        description: "Sync stable, check without writing, publish the selected branch, or republish current branch"
         type: choice
-        options: [sync, check, current]
+        options: [sync, check, current, republish]
         default: sync
 
 permissions:
@@ -31,6 +31,7 @@ jobs:
       version: ${{ steps.sync.outputs.version }}
       tag: ${{ steps.sync.outputs.tag }}
       published: ${{ steps.sync.outputs.published }}
+      overwrite: ${{ steps.sync.outputs.overwrite }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -44,7 +45,7 @@ jobs:
         run: |
           published=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
           upstream=''
-          if [[ "$MODE" != current ]]; then
+          if [[ "$MODE" != current && "$MODE" != republish ]]; then
             upstream=$(gh api repos/pingdotgg/t3code/releases/latest --jq '.tag_name')
           fi
           node .github/scripts/omp-stable.cjs prepare "$published" "$upstream"
@@ -191,11 +192,18 @@ jobs:
           BASE: ${{ needs.prepare.outputs.base }}
           SHA: ${{ needs.prepare.outputs.sha }}
           PUBLISHED: ${{ needs.prepare.outputs.published }}
+          OVERWRITE: ${{ needs.prepare.outputs.overwrite }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           (cd release-assets && sha256sum --check SHA256SUMS)
-          gh auth setup-git
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
-          node .github/scripts/omp-stable.cjs push "$latest"
+          if [[ "${OVERWRITE:-false}" == "true" ]]; then
+            gh release delete "$RELEASE_TAG" --yes || true
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$RELEASE_TAG" || true
+          else
+            gh auth setup-git
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+            node .github/scripts/omp-stable.cjs push "$latest"
+          fi
       - name: Write release notes
         shell: bash
         env:

@@ -91,10 +91,30 @@ function mergeStable(upstream, version) {
 }
 
 function prepare([publishedTag, upstreamTag]) {
-  const manual = process.env.MODE === "current";
+  const mode = process.env.MODE || "sync";
+  const republish = mode === "republish";
+  const manual = mode === "current" || republish;
   const branch = manual ? process.env.GITHUB_REF_NAME : "stable";
-  if (manual && branch !== "stable") throw new Error("Current mode is allowed only on stable");
+  if (mode === "current" && branch !== "stable") {
+    throw new Error("Current mode is allowed only on stable");
+  }
+  if (republish && branch !== "main" && branch !== "stable") {
+    throw new Error("Republish mode is allowed only on main or stable");
+  }
   const published = stableVersion(publishedTag, true);
+  if (republish) {
+    const { base } = checkout(branch, "");
+    if (base !== process.env.GITHUB_SHA) throw new Error("Dispatch branch moved");
+    const version = JSON.parse(fs.readFileSync("apps/desktop/package.json", "utf8")).version;
+    if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error("Invalid desktop version");
+    const tag = `omp-v${version}`;
+    summary(`### ${tag} (republish)\n\n${branch} base: ${base}\n\nCandidate: ${base}`);
+    fs.appendFileSync(
+      process.env.GITHUB_OUTPUT,
+      `branch=${branch}\nbase=${base}\nupstream=\nsha=${base}\nversion=${version}\ntag=${tag}\npublished=${published}\noverwrite=true\n`,
+    );
+    return;
+  }
   const version = manual
     ? JSON.parse(git("show", "HEAD:apps/desktop/package.json")).version
     : stableVersion(upstreamTag, false);
@@ -122,7 +142,7 @@ function prepare([publishedTag, upstreamTag]) {
   summary(
     `### ${tag}\n\n${branch} base: ${base}\n\nUpstream: ${upstream ?? "manual"}\n\nCandidate: ${sha}`,
   );
-  if (process.env.MODE === "check") return;
+  if (mode === "check") return;
   if (sha !== base) {
     git(
       "bundle",
@@ -135,7 +155,7 @@ function prepare([publishedTag, upstreamTag]) {
   }
   fs.appendFileSync(
     process.env.GITHUB_OUTPUT,
-    `branch=${branch}\nbase=${base}\nupstream=${upstream ?? ""}\nsha=${sha}\nversion=${version}\ntag=${tag}\npublished=${published}\n`,
+    `branch=${branch}\nbase=${base}\nupstream=${upstream ?? ""}\nsha=${sha}\nversion=${version}\ntag=${tag}\npublished=${published}\noverwrite=false\n`,
   );
 }
 
