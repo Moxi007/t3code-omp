@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   dmg:
-    runs-on: blacksmith-12vcpu-macos-26
+    runs-on: macos-26
     timeout-minutes: 45
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
@@ -35,7 +35,7 @@ jobs:
       - name: Install desktop dependencies
         run: |
           rustup target add aarch64-apple-darwin
-          vp install --frozen-lockfile --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
+          vp install --frozen-lockfile --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/mobile... --filter=@t3tools/scripts...
       - name: Package the stable desktop app
         run: |
           version=0.1.18
