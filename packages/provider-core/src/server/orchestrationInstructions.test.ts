@@ -216,5 +216,18 @@ describe("T3 device instructions", () => {
 
     const prose = "Why does <t3_code_instructions> show up in chat?";
     assert.equal(stripT3PromptInstructions(prose), prose);
+
+    const delegateOnly = t3AcpPromptWithInstructions({
+      prompt: "Delegate the implementation.",
+      state: {
+        interactionMode: "default",
+        hasT3Mcp: true,
+        hasDeviceTools: false,
+        hasBrowserTools: false,
+        nativeSubagents: false,
+      },
+    });
+    assert.include(delegateOnly, "Use `delegate_task` for subagents");
+    assert.notInclude(delegateOnly, "use your native tool when the child uses your provider");
   });
 });

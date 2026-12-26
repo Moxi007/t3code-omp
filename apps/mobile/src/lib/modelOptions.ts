@@ -8,7 +8,7 @@ import { msg, type M, mSource } from "gt-react-native";
 
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import { isManagedDriverAllowed } from "@t3tools/contracts/managedPolicy";
-import type { ModelCapabilities } from "@t3tools/contracts/model";
+import { type ModelCapabilities, PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { isProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
@@ -79,6 +79,8 @@ function providerDisplayLabel(provider: {
   if (provider.driver === "codex") return "Codex";
   if (provider.driver === "claudeAgent") return "Claude";
   if (provider.driver === "pi") return "Pi";
+  if (provider.driver === "ohMyPi" && isProviderDriverKind(provider.driver))
+    return PROVIDER_DISPLAY_NAMES[provider.driver] ?? provider.instanceId;
   return provider.instanceId;
 }
 

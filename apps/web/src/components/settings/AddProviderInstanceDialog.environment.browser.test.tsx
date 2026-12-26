@@ -143,6 +143,26 @@ function setup() {
 }
 
 describe("AddProviderInstanceDialog environment routing", () => {
+  it("shows Oh My Pi in the provider grid with a transparent full-size glyph", async () => {
+    setup();
+    await using _screen = await render(dialog());
+    const tile = [...document.querySelectorAll<HTMLElement>('[role="radio"]')].find((element) =>
+      element.textContent?.startsWith("Oh My Pi"),
+    )!;
+    await expect.element(tile).toBeVisible();
+    const icon = tile.querySelector<SVGSVGElement>("svg[data-provider-package-icon]")!;
+    expect(icon.querySelectorAll("path")).toHaveLength(1);
+    expect(icon.querySelector("rect")).toBeNull();
+    const glyph = icon.querySelector("path")!;
+    const bounds = glyph.getBBox();
+    expect(bounds.width / icon.viewBox.baseVal.width).toBeGreaterThanOrEqual(0.9);
+    expect(bounds.height / icon.viewBox.baseVal.height).toBeGreaterThanOrEqual(0.85);
+    await choose("Oh My Pi");
+    await click("Next");
+    await click("Advanced");
+    expect(input("#add-provider-instance-id").value).toBe("ohMyPi");
+  });
+
   it("chooses an unused identity for another account without replacing configured instances", async () => {
     setup();
     settingsHooks.read.mockReturnValue({

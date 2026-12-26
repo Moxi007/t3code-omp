@@ -772,6 +772,9 @@ export interface AcpAdapterFlavor {
     ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
   };
   readonly runtimeHarness?: string;
+  readonly getModelContextWindow?: ProviderAdapter.ProviderAdapterSessionRuntime["getModelContextWindow"];
+  /** Prefer T3's app-owned delegation over provider-native child agents. */
+  readonly nativeSubagents?: boolean;
   readonly registerExtensions?: (
     context: AcpAdapterExtensionContext,
   ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
@@ -11999,6 +12002,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             hasT3Mcp: mcpSession !== undefined,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
             hasBrowserTools: mcpSession?.capabilities?.has("preview") === true,
+            nativeSubagents: flavor.nativeSubagents ?? true,
             ...(toolExposure === undefined ? {} : { toolExposure }),
           } satisfies T3AcpInstructionState;
           const userText =
@@ -13541,6 +13545,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             return providerSession;
           },
           canResumeAfterRestart: canLoadSession || canResumeSession,
+          ...(flavor.getModelContextWindow
+            ? { getModelContextWindow: flavor.getModelContextWindow }
+            : {}),
           ...(flavor.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: flavor.idleTimeoutMs }),
           events: Stream.fromEffectRepeat(Queue.take(events)),
           hasPendingBackgroundWork: sessionHasPendingBackgroundWork,

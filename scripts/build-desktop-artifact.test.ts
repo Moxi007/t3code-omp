@@ -26,6 +26,7 @@ import {
   DESKTOP_FILE_EXCLUSIONS,
   packWindowsServerAsar,
   pruneOnnxBindings,
+  renderMacEntitlementsWithoutPasskeys,
   renderMacPasskeyEntitlements,
   resolveMacFileExclusions,
   resolveMacWebAuthnEntitlements,
@@ -963,6 +964,60 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     assert.notInclude(entitlements, "keychain-access-groups");
     assert.notInclude(entitlements, "com.apple.developer.web-browser.public-key-credential");
   });
+
+  it("renders hardened runtime entitlements without restricted passkey entitlements", () => {
+    const entitlements = renderMacEntitlementsWithoutPasskeys();
+
+    assert.include(entitlements, "<key>com.apple.security.cs.allow-jit</key>");
+    assert.match(
+      entitlements,
+      /<key>com\.apple\.security\.automation\.apple-events<\/key>\s*<true\/>/u,
+    );
+    assert.match(entitlements, /<key>com\.apple\.security\.device\.camera<\/key>\s*<true\/>/u);
+    assert.match(entitlements, /<key>com\.apple\.security\.device\.audio-input<\/key>\s*<true\/>/u);
+    assert.notInclude(entitlements, "com.apple.application-identifier");
+    assert.notInclude(entitlements, "com.apple.developer.team-identifier");
+    assert.notInclude(entitlements, "com.apple.developer.associated-domains");
+    assert.notInclude(entitlements, "keychain-access-groups");
+    assert.notInclude(entitlements, "com.apple.developer.web-browser.public-key-credential");
+  });
+
+  it.effect("adds a macOS provisioning profile to the build config only when supplied", () =>
+    Effect.gen(function* () {
+      const withoutProfile = yield* createBuildConfig(
+        "mac",
+        "dmg",
+        "0.1.19",
+        true,
+        false,
+        undefined,
+        { entitlementsPath: "/tmp/t3.entitlements" },
+      );
+      const withProfile = yield* createBuildConfig("mac", "dmg", "0.1.19", true, false, undefined, {
+        entitlementsPath: "/tmp/t3.entitlements",
+        provisioningProfilePath: "/tmp/t3.provisionprofile",
+      });
+      const macProperty = (config: unknown, key: string): unknown => {
+        if (typeof config !== "object" || config === null || !("mac" in config)) {
+          return undefined;
+        }
+        const { mac } = config;
+        if (typeof mac !== "object" || mac === null) return undefined;
+        return Object.getOwnPropertyDescriptor(mac, key)?.value;
+      };
+
+      assert.equal(macProperty(withoutProfile, "entitlements"), "/tmp/t3.entitlements");
+      assert.isUndefined(macProperty(withoutProfile, "provisioningProfile"));
+      assert.equal(macProperty(withProfile, "entitlements"), "/tmp/t3.entitlements");
+      assert.equal(macProperty(withProfile, "provisioningProfile"), "/tmp/t3.provisionprofile");
+    }).pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({ env: { GITHUB_REPOSITORY: "pingdotgg/t3code" } }),
+        ),
+      ),
+    ),
+  );
 
   it("grants in-app browser passkey entitlements only when the provisioning profile does", () => {
     const configuration = { appId: "com.t3tools.t3code", teamId: "ABC1234567" };

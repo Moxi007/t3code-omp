@@ -41,6 +41,11 @@ export const PROVIDER_PRESENTATION = {
     color: "#8c7bd1",
     driverKind: ProviderDriverKind.make("antigravity"),
   },
+  ohMyPi: {
+    label: PROVIDER_DISPLAY_NAMES[ProviderDriverKind.make("ohMyPi")] ?? "OMP",
+    color: "#9953cf",
+    driverKind: ProviderDriverKind.make("ohMyPi"),
+  },
   pi: {
     label: "Pi",
     color: "#4d9f8a",
