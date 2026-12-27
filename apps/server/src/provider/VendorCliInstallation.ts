@@ -1,4 +1,5 @@
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { recordVendorInstall } from "@t3tools/provider-core/server/vendorInstallReceipt";
 import type { ProviderInstallState } from "@t3tools/contracts/providerSetup";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -62,6 +63,8 @@ export interface VendorCliInstallInput {
   readonly env: NodeJS.ProcessEnv;
   /** Finds a usable CLI, or fails. It runs before the script too, so a usable CLI is never reinstalled. */
   readonly verify?: Effect.Effect<VendorCliExecutable, VendorCliInstallationError>;
+  /** Refuses to run the script when an unmanaged file already occupies this install path. */
+  readonly existingTargetPath?: string | undefined;
   readonly fallback?: VendorCliFallback;
 }
 
@@ -84,6 +87,7 @@ const DISPLAY_NAMES: Record<VendorCliInstallDriver, string> = {
   claudeAgent: "Claude Code",
   codex: "Codex",
   antigravity: "Antigravity",
+  ohMyPi: "Oh My Pi",
 };
 const SCRIPT_TIMEOUT = "15 minutes";
 const VERSION_TIMEOUT = "30 seconds";
@@ -160,6 +164,7 @@ export const make = Effect.fn("VendorCliInstallation.make")(function* (
     claudeAgent: yield* SubscriptionRef.make(idle("claudeAgent")),
     codex: yield* SubscriptionRef.make(idle("codex")),
     antigravity: yield* SubscriptionRef.make(idle("antigravity")),
+    ohMyPi: yield* SubscriptionRef.make(idle("ohMyPi")),
   } satisfies Record<VendorCliInstallDriver, SubscriptionRef.SubscriptionRef<ProviderInstallState>>;
   // The one install running per driver. While it runs, its operation is the driver's state.
   const running = new Map<
@@ -384,6 +389,19 @@ export const make = Effect.fn("VendorCliInstallation.make")(function* (
         const run = Effect.gen(function* () {
           const existing = yield* verify.pipe(Effect.option);
           if (Option.isSome(existing)) return yield* succeed(existing.value);
+          if (input.existingTargetPath !== undefined) {
+            const occupied = yield* fileSystem.lstat(input.existingTargetPath).pipe(
+              Effect.as(true),
+              Effect.catch((error) => Effect.succeed(error.reason._tag !== "NotFound")),
+            );
+            if (occupied) {
+              return yield* failure(
+                driver,
+                "install",
+                `${name} already exists at ${input.existingTargetPath}. Move or remove it before installing.`,
+              );
+            }
+          }
           yield* update({ phase: "downloading", message: `Running the ${name} installer.` });
           const script = yield* runScript(driver, input.env).pipe(Effect.result);
           const scriptFailure =
@@ -401,7 +419,14 @@ export const make = Effect.fn("VendorCliInstallation.make")(function* (
             (yield* CommandResolutionCache).clear();
             yield* update({ phase: "verifying", message: `Checking the new ${name} CLI.` });
             const installed = yield* verify.pipe(Effect.result);
-            if (installed._tag === "Success") return yield* succeed(installed.success);
+            if (installed._tag === "Success") {
+              if (driver === "ohMyPi" && input.existingTargetPath !== undefined) {
+                yield* recordVendorInstall(fileSystem, input.existingTargetPath).pipe(
+                  Effect.ignore({ log: true }),
+                );
+              }
+              return yield* succeed(installed.success);
+            }
             if (!input.fallback) return yield* installed.failure;
           } else if (!input.fallback) {
             return yield* scriptFailure;

@@ -163,6 +163,8 @@ import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ProjectEnrichment from "./project/ProjectEnrichmentService.ts";
 import * as ProjectService from "./project/ProjectService.ts";
+import { ProjectionStoreThreadNotFoundError } from "./orchestration-v2/ProjectionStore.ts";
+import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import { makeMcpTestBaseLayer } from "../testkit/McpToolkitSupport.ts";
 import {
   makeMessage,
@@ -3985,7 +3987,6 @@ it.effect(
       );
     }).pipe(Effect.provide(Layer.fresh(ReplayTestLayer)), Effect.scoped),
 );
-
 const serverConfigEventJsonCodec = Schema.toCodecJson(ServerConfigStreamEvent);
 const encodeServerConfigEventJson = Schema.encodeSync(serverConfigEventJsonCodec);
 const decodeServerConfigEventJson = Schema.decodeUnknownSync(serverConfigEventJsonCodec);
@@ -5048,4 +5049,120 @@ it.effect(
         assert.strictEqual(omittedVisibleCheckpointItem.filesOmitted, true);
       }
     }).pipe(Effect.provide(Layer.fresh(ReplayTestLayer)), Effect.scoped),
+);
+
+it.effect(
+  "ompComposer returns quiet results for missing or deleted threads and preserves other errors",
+  () =>
+    Effect.gen(function* () {
+      const now = DateTime.makeUnsafe("2026-12-27T14:20:00.000Z");
+      const instanceId = ProviderInstanceId.make("ohMyPi");
+      const directMissingId = ThreadId.make("omp-missing-direct");
+      const wrappedMissingId = ThreadId.make("omp-missing-wrapped");
+      const deletedId = ThreadId.make("omp-deleted");
+      const brokenId = ThreadId.make("omp-broken");
+      const deletedProjection = makeEmptyThreadProjection(
+        makeThread(deletedId, now, {
+          providerInstanceId: instanceId,
+          modelSelection: { instanceId, model: "default" },
+          deletedAt: now,
+        }),
+      );
+      const services = Layer.mergeAll(
+        Layer.succeed(
+          ThreadManagement.ThreadManagementService,
+          ThreadManagement.ThreadManagementService.of({
+            getThreadRecords: (threadId: ThreadId) => {
+              if (threadId === directMissingId) {
+                return Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId })) as never;
+              }
+              if (threadId === wrappedMissingId) {
+                return Effect.fail(
+                  new Orchestrator.OrchestratorProjectionError({
+                    threadId,
+                    cause: new ProjectionStoreThreadNotFoundError({ threadId }),
+                  }),
+                );
+              }
+              if (threadId === deletedId) {
+                return Effect.succeed(deletedProjection);
+              }
+              return Effect.fail(
+                new Orchestrator.OrchestratorProjectionError({
+                  threadId,
+                  cause: new Error("database read failed"),
+                }),
+              );
+            },
+          } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+        ),
+        Layer.succeed(
+          ProviderSessionManager.ProviderSessionManagerV2,
+          ProviderSessionManager.ProviderSessionManagerV2.of({
+            get: () => Effect.succeedNone,
+          } as unknown as ProviderSessionManager.ProviderSessionManagerV2["Service"]),
+        ),
+        Layer.succeed(
+          ServerSettings.ServerSettingsService,
+          ServerSettings.ServerSettingsService.of({
+            getSettings: Effect.die("unused"),
+          } as unknown as ServerSettings.ServerSettingsService["Service"]),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        assert.deepEqual(
+          yield* Ws.handleOmpComposerRequest({
+            threadId: directMissingId,
+            instanceId,
+            type: "loop_status",
+          }),
+          { loop: null },
+        );
+        assert.deepEqual(
+          yield* Ws.handleOmpComposerRequest({
+            threadId: directMissingId,
+            instanceId,
+            type: "predict_word",
+            text: "hel",
+            cursor: 3,
+          }),
+          { suffix: null },
+        );
+        assert.deepEqual(
+          yield* Ws.handleOmpComposerRequest({
+            threadId: directMissingId,
+            instanceId,
+            type: "predict_word_feedback",
+            text: "hel",
+            cursor: 3,
+            suggestion: "lo",
+            accepted: false,
+          }),
+          {},
+        );
+        assert.deepEqual(
+          yield* Ws.handleOmpComposerRequest({
+            threadId: wrappedMissingId,
+            instanceId,
+            type: "loop_status",
+          }),
+          { loop: null },
+        );
+        assert.deepEqual(
+          yield* Ws.handleOmpComposerRequest({
+            threadId: deletedId,
+            instanceId,
+            type: "loop_status",
+          }),
+          { loop: null },
+        );
+        const failure = yield* Ws.handleOmpComposerRequest({
+          threadId: brokenId,
+          instanceId,
+          type: "loop_status",
+        }).pipe(Effect.flip);
+        assert.strictEqual(failure._tag, "OrchestrationV2OmpComposerError");
+      }).pipe(Effect.provide(services));
+    }),
 );

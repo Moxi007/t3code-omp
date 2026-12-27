@@ -2,7 +2,7 @@ import type { ProviderInstallState } from "@t3tools/contracts/providerSetup";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { expect, it } from "vite-plus/test";
 
-import { providerInstallStep, providerProgram } from "./providerInstall.ts";
+import { providerInstallStep, providerProgram, providerRuntimeState } from "./providerInstall.ts";
 
 it("follows an install by what the environment reports, until it reports the provider", () => {
   const codex = {
@@ -47,6 +47,41 @@ it("follows an install by what the environment reports, until it reports the pro
   expect(step({ ...idle, phase: "succeeded" }, { ...codex, checkedAt: "after" })).toMatchObject({
     kind: "offer",
   });
+  const omp = {
+    ...codex,
+    driver: "ohMyPi",
+  } as ServerProvider;
+  expect(step(idle, omp)).toMatchObject({
+    kind: "offer",
+    note: "Runs Oh My Pi's installer, which may also change your shell profile.",
+  });
+});
+
+it("does not offer a reinstall for a working Oh My Pi installed by the vendor script", () => {
+  const omp = {
+    driver: "ohMyPi",
+    enabled: true,
+    installed: true,
+    checkedAt: "now",
+    status: "ready",
+    auth: { status: "authenticated" },
+    setup: { canAuthenticate: true, canInstall: true },
+  } as ServerProvider;
+  const installation = {
+    driver: "ohMyPi",
+    phase: "idle",
+    totalBytes: null,
+    installedVersion: "19.8.14",
+    version: null,
+  } as ProviderInstallState;
+  expect(
+    providerRuntimeState(
+      omp,
+      installation,
+      { name: "Oh My Pi", enabled: true, customBinary: false, managedRuntime: false },
+      new Intl.NumberFormat("en"),
+    ).install,
+  ).toBeNull();
 });
 
 it("offers each action for a downloaded program in one place on the provider's page", () => {

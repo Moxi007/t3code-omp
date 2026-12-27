@@ -88,6 +88,16 @@ function parseProviderHeaders(
 
 const NO_SUBSCRIPTION = () => () => {};
 const NO_SESSIONS = () => EMPTY_ACP_SESSION_LIST;
+const OMP_PROVIDER_PROTOCOLS = [
+  "openai-completions",
+  "openai-responses",
+  "anthropic-messages",
+  "google-generative-ai",
+  "openai-codex-responses",
+  "azure-openai-responses",
+  "bedrock-converse-stream",
+  "google-vertex",
+] as const;
 
 interface AcpSessionManagementProps {
   readonly environmentId: EnvironmentId;
@@ -153,8 +163,26 @@ function InstanceSessionManagement(
   const [loadingProviders, setLoadingProviders] = useState(false);
   const [savingProviderId, setSavingProviderId] = useState<string | null>(null);
   const [providerDrafts, setProviderDrafts] = useState<
-    Readonly<Record<string, { apiType: string; baseUrl: string; headers: string }>>
+    Readonly<
+      Record<
+        string,
+        {
+          apiType: string;
+          baseUrl: string;
+          headers: string;
+          apiKey: string;
+          clearApiKey: boolean;
+        }
+      >
+    >
   >({});
+  const [newProvider, setNewProvider] = useState<{
+    readonly providerId: string;
+    readonly apiType: string;
+    readonly baseUrl: string;
+    readonly headers: string;
+    readonly apiKey: string;
+  } | null>(null);
   const [previousProjectId, setPreviousProjectId] = useState(projectId);
   if (previousProjectId !== projectId) {
     setPreviousProjectId(projectId);
@@ -163,6 +191,7 @@ function InstanceSessionManagement(
     setLoadingProviders(false);
     setSavingProviderId(null);
     setProviderDrafts({});
+    setNewProvider(null);
   }
   const listSessions = useAtomCommand(serverEnvironment.listAcpRegistrySessions, {
     reportFailure: false,
@@ -188,6 +217,8 @@ function InstanceSessionManagement(
   const canLogout = canSignOutOfAcpAgent(props.provider);
   const canDelete = props.provider.nativeSessions?.canDelete === true;
   const canConfigureProviders = props.provider.configurableProviders === true;
+  const isOmp = props.provider.driver === "ohMyPi";
+  const needsProject = projectId === null && !isOmp;
   const projectOperationPending =
     loading ||
     importingId !== null ||
@@ -240,11 +271,14 @@ function InstanceSessionManagement(
 
   const loadProviders = async (resetProviderId?: string) => {
     const generation = projectGeneration.current;
-    if (projectId === null || loadingProviders) return;
+    if ((projectId === null && !isOmp) || loadingProviders) return;
     setLoadingProviders(true);
     const result = await listProviders({
       environmentId: props.environmentId,
-      input: { instanceId: props.instanceId, projectId },
+      input: {
+        instanceId: props.instanceId,
+        ...(projectId === null ? {} : { projectId }),
+      },
     });
     if (generation !== projectGeneration.current) return;
     setLoadingProviders(false);
@@ -260,20 +294,26 @@ function InstanceSessionManagement(
               apiType: provider.current?.apiType ?? provider.supported[0] ?? "",
               baseUrl: provider.current?.baseUrl ?? "",
               headers: "",
+              apiKey: "",
+              clearApiKey: false,
             },
           ]),
         ),
       );
       return;
     }
-    reportFailure(gt`Could not list ACP providers`, result, m);
+    reportFailure(
+      isOmp ? gt`Could not list OMP providers` : gt`Could not list ACP providers`,
+      result,
+      m,
+    );
   };
 
   const saveProvider = async (provider: AcpRegistryConfigurableProvider) => {
     const generation = projectGeneration.current;
     if (
       !readEnvironmentScope(props.environmentId, AuthProvidersManageScope) ||
-      projectId === null ||
+      (projectId === null && !isOmp) ||
       savingProviderId !== null ||
       loadingProviders
     )
@@ -290,16 +330,24 @@ function InstanceSessionManagement(
       return;
     }
     const headers = parsedHeaders.headers;
+    const apiKey = draft.apiKey.trim();
     setSavingProviderId(provider.providerId);
     const result = await setProvider({
       environmentId: props.environmentId,
       input: {
         instanceId: props.instanceId,
-        projectId,
+        ...(projectId === null ? {} : { projectId }),
         providerId: provider.providerId,
         apiType: draft.apiType,
         baseUrl: draft.baseUrl,
         ...(headers === undefined ? {} : { headers }),
+        ...(isOmp
+          ? apiKey.length > 0
+            ? { apiKey }
+            : draft.clearApiKey
+              ? { apiKey: "" }
+              : {}
+          : {}),
       },
     });
     if (generation !== projectGeneration.current) return;
@@ -308,15 +356,110 @@ function InstanceSessionManagement(
       await loadProviders(provider.providerId);
       return;
     }
-    reportFailure(gt`Could not configure ACP provider`, result, m);
+    reportFailure(
+      isOmp ? gt`Could not configure OMP provider` : gt`Could not configure ACP provider`,
+      result,
+      m,
+    );
+  };
+
+  const addProvider = async () => {
+    const generation = projectGeneration.current;
+    if (
+      !isOmp ||
+      newProvider === null ||
+      savingProviderId !== null ||
+      loadingProviders ||
+      !readEnvironmentScope(props.environmentId, AuthProvidersManageScope)
+    )
+      return;
+    const providerId = newProvider.providerId.trim();
+    if (
+      providerId.length === 0 ||
+      newProvider.apiType.length === 0 ||
+      newProvider.baseUrl.trim().length === 0
+    )
+      return;
+    if (providers.some((provider) => provider.providerId === providerId)) {
+      toastManager.add({
+        type: "error",
+        title: gt`Provider already exists`,
+        description: gt`Edit the existing provider instead of adding it again.`,
+      });
+      return;
+    }
+    const parsedHeaders = parseProviderHeaders(newProvider.headers, m);
+    if (!parsedHeaders.ok) {
+      toastManager.add({
+        type: "error",
+        title: gt`Invalid provider headers`,
+        description: parsedHeaders.error,
+      });
+      return;
+    }
+    const headers = parsedHeaders.headers;
+    const apiKey = newProvider.apiKey.trim();
+    setSavingProviderId(providerId);
+    const result = await setProvider({
+      environmentId: props.environmentId,
+      input: {
+        instanceId: props.instanceId,
+        ...(projectId === null ? {} : { projectId }),
+        providerId,
+        apiType: newProvider.apiType,
+        baseUrl: newProvider.baseUrl,
+        ...(headers === undefined ? {} : { headers }),
+        ...(apiKey.length > 0 ? { apiKey } : {}),
+      },
+    });
+    if (generation !== projectGeneration.current) return;
+    setSavingProviderId(null);
+    if (result._tag === "Success") {
+      setNewProvider(null);
+      await loadProviders(providerId);
+      return;
+    }
+    reportFailure(gt`Could not add OMP provider`, result, m);
+  };
+
+  const enableProvider = async (provider: AcpRegistryConfigurableProvider) => {
+    const generation = projectGeneration.current;
+    if (!isOmp || savingProviderId !== null || loadingProviders || provider.current === null)
+      return;
+    if (!readEnvironmentScope(props.environmentId, AuthProvidersManageScope)) return;
+    setSavingProviderId(provider.providerId);
+    const result = await setProvider({
+      environmentId: props.environmentId,
+      input: {
+        instanceId: props.instanceId,
+        ...(projectId === null ? {} : { projectId }),
+        providerId: provider.providerId,
+        apiType: provider.current.apiType,
+        baseUrl: provider.current.baseUrl,
+      },
+    });
+    if (generation !== projectGeneration.current) return;
+    setSavingProviderId(null);
+    if (result._tag === "Success") {
+      await loadProviders(provider.providerId);
+      return;
+    }
+    reportFailure(gt`Could not enable OMP provider`, result, m);
   };
 
   const disableConfiguredProvider = async (provider: AcpRegistryConfigurableProvider) => {
     const generation = projectGeneration.current;
-    if (projectId === null || savingProviderId !== null || loadingProviders || provider.required)
+    if (
+      (projectId === null && !isOmp) ||
+      savingProviderId !== null ||
+      loadingProviders ||
+      provider.required
+    )
       return;
     const confirmed = await ensureLocalApi().dialogs.confirm(
-      gt`Disable ACP provider "${{ provider: provider.providerId }}"?`,
+      isOmp
+        ? gt`Disable OMP provider "${{ provider: provider.providerId }}"? Its saved configuration and key stay in models.yml.`
+        : gt`Disable ACP provider "${{ provider: provider.providerId }}"?`,
       { variant: "destructive" },
     );
     if (
@@ -328,7 +471,11 @@ function InstanceSessionManagement(
     setSavingProviderId(provider.providerId);
     const result = await disableProvider({
       environmentId: props.environmentId,
-      input: { instanceId: props.instanceId, projectId, providerId: provider.providerId },
+      input: {
+        instanceId: props.instanceId,
+        ...(projectId === null ? {} : { projectId }),
+        providerId: provider.providerId,
+      },
     });
     if (generation !== projectGeneration.current) return;
     setSavingProviderId(null);
@@ -336,7 +483,11 @@ function InstanceSessionManagement(
       await loadProviders(provider.providerId);
       return;
     }
-    reportFailure(gt`Could not disable ACP provider`, result, m);
+    reportFailure(
+      isOmp ? gt`Could not disable OMP provider` : gt`Could not disable ACP provider`,
+      result,
+      m,
+    );
   };
 
   const logoutProvider = async () => {
@@ -498,30 +649,59 @@ function InstanceSessionManagement(
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <p className="text-xs font-medium text-foreground">
-                <T>Agent providers</T>
+                {isOmp ? <T>OMP providers</T> : <T>Agent providers</T>}
               </p>
               <p className="text-xs text-muted-foreground">
-                <T>Configure non-secret routing. Headers are write-only.</T>
+                {isOmp ? (
+                  <T>
+                    Configure custom providers in OMP models.yml. Keys and headers are write-only.
+                  </T>
+                ) : (
+                  <T>Configure non-secret routing. Headers are write-only.</T>
+                )}
               </p>
             </div>
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              disabled={
-                !canRead || loadingProviders || savingProviderId !== null || projectId === null
-              }
-              onClick={() => void loadProviders()}
-            >
-              {loadingProviders
-                ? gt`Loading`
-                : providers.length === 0
-                  ? gt`List providers`
-                  : gt`Refresh`}
-            </Button>
+            <div className="flex items-center gap-2">
+              {isOmp ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={props.readOnly || loadingProviders || savingProviderId !== null}
+                  onClick={() =>
+                    setNewProvider((current) =>
+                      current === null
+                        ? {
+                            providerId: "",
+                            apiType: OMP_PROVIDER_PROTOCOLS[0],
+                            baseUrl: "",
+                            headers: "",
+                            apiKey: "",
+                          }
+                        : null,
+                    )
+                  }
+                >
+                  {newProvider === null ? gt`Add provider` : gt`Cancel`}
+                </Button>
+              ) : null}
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={!canRead || loadingProviders || savingProviderId !== null || needsProject}
+                onClick={() => void loadProviders()}
+              >
+                {loadingProviders
+                  ? gt`Loading`
+                  : providers.length === 0
+                    ? gt`List providers`
+                    : gt`Refresh`}
+              </Button>
+            </div>
           </div>
 
-          {!canList && props.projects.length > 1 ? (
+          {!isOmp && !canList && props.projects.length > 1 ? (
             <Select
               value={projectId ?? ""}
               disabled={!canRead || projectOperationPending}
@@ -551,6 +731,87 @@ function InstanceSessionManagement(
             </Select>
           ) : null}
 
+          {newProvider !== null ? (
+            <div className="grid gap-2 border-y border-border/60 py-3">
+              <Input
+                size="sm"
+                aria-label={gt`New OMP provider ID`}
+                placeholder={gt`Provider ID, e.g. my-gateway`}
+                value={newProvider.providerId}
+                disabled={props.readOnly || savingProviderId !== null}
+                onValueChange={(value) => setNewProvider({ ...newProvider, providerId: value })}
+              />
+              <div className="grid gap-2 sm:grid-cols-[minmax(0,14rem)_minmax(0,1fr)]">
+                <Select
+                  value={newProvider.apiType}
+                  disabled={props.readOnly || savingProviderId !== null}
+                  onValueChange={(value) => {
+                    if (value !== null) setNewProvider({ ...newProvider, apiType: value });
+                  }}
+                >
+                  <SelectTrigger aria-label={gt`New OMP provider protocol`} size="sm">
+                    <SelectValue>{newProvider.apiType}</SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    {OMP_PROVIDER_PROTOCOLS.map((protocol) => (
+                      <SelectItem key={protocol} value={protocol}>
+                        {protocol}
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+                <Input
+                  size="sm"
+                  type="url"
+                  aria-label={gt`New OMP provider base URL`}
+                  placeholder="https://api.example.com"
+                  value={newProvider.baseUrl}
+                  disabled={props.readOnly || savingProviderId !== null}
+                  onValueChange={(value) => setNewProvider({ ...newProvider, baseUrl: value })}
+                />
+              </div>
+              <Input
+                size="sm"
+                type="password"
+                autoComplete="off"
+                aria-label={gt`New OMP provider API key`}
+                placeholder={gt`API key or environment variable name`}
+                value={newProvider.apiKey}
+                disabled={props.readOnly || savingProviderId !== null}
+                onValueChange={(value) => setNewProvider({ ...newProvider, apiKey: value })}
+              />
+              <Input
+                size="sm"
+                type="password"
+                aria-label={gt`New OMP provider headers JSON`}
+                placeholder={gt`Write-only headers JSON, e.g. ${{ example: '{"Authorization":"Bearer …"}' }}`}
+                value={newProvider.headers}
+                disabled={props.readOnly || savingProviderId !== null}
+                onValueChange={(value) => setNewProvider({ ...newProvider, headers: value })}
+              />
+              <div className="flex justify-end">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={
+                    props.readOnly ||
+                    savingProviderId !== null ||
+                    loadingProviders ||
+                    newProvider.providerId.trim().length === 0 ||
+                    newProvider.apiType.length === 0 ||
+                    newProvider.baseUrl.trim().length === 0
+                  }
+                  onClick={() => void addProvider()}
+                >
+                  {savingProviderId === newProvider.providerId.trim()
+                    ? gt`Saving`
+                    : gt`Save new provider`}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
           {providers.length > 0 ? (
             <div className="divide-y divide-border/60 border-y border-border/60">
               {providers.map((provider) => {
@@ -558,6 +819,8 @@ function InstanceSessionManagement(
                   apiType: provider.current?.apiType ?? provider.supported[0] ?? "",
                   baseUrl: provider.current?.baseUrl ?? "",
                   headers: "",
+                  apiKey: "",
+                  clearApiKey: false,
                 };
                 const updateDraft = (update: Partial<typeof draft>) =>
                   setProviderDrafts((current) => ({
@@ -572,10 +835,12 @@ function InstanceSessionManagement(
                           {provider.providerId}
                         </p>
                         <p className="text-3xs text-muted-foreground">
-                          {provider.current === null
+                          {(isOmp && provider.disabled === true) || provider.current === null
                             ? gt({ context: "ACP provider status" })`Disabled`
                             : gt`Configured`}
                           {provider.required ? ` · ${gt`Required`}` : ""}
+                          {isOmp && provider.hasApiKey === true ? ` · ${gt`Key saved`}` : ""}
+                          {isOmp && provider.hasHeaders === true ? ` · ${gt`Headers saved`}` : ""}
                         </p>
                       </div>
                       <div className="flex items-center gap-1">
@@ -596,7 +861,19 @@ function InstanceSessionManagement(
                             ? gt`Saving`
                             : gt({ context: "verb" })`Save`}
                         </Button>
-                        {!provider.required && provider.current !== null ? (
+                        {isOmp && provider.disabled === true && provider.current !== null ? (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            disabled={
+                              props.readOnly || savingProviderId !== null || loadingProviders
+                            }
+                            onClick={() => void enableProvider(provider)}
+                          >
+                            <T>Enable</T>
+                          </Button>
+                        ) : !provider.required && provider.current !== null ? (
                           <Button
                             type="button"
                             size="xs"
@@ -611,7 +888,7 @@ function InstanceSessionManagement(
                         ) : null}
                       </div>
                     </div>
-                    <div className="grid gap-2 sm:grid-cols-[9rem_minmax(0,1fr)]">
+                    <div className="grid gap-2 sm:grid-cols-[minmax(0,14rem)_minmax(0,1fr)]">
                       <Select
                         value={draft.apiType}
                         disabled={props.readOnly || savingProviderId !== null}
@@ -643,15 +920,81 @@ function InstanceSessionManagement(
                         onValueChange={(value) => updateDraft({ baseUrl: value })}
                       />
                     </div>
+                    {isOmp ? (
+                      provider.hasApiKey === true ? (
+                        <div className="flex items-center gap-2">
+                          <Input
+                            size="sm"
+                            className="min-w-0 flex-1"
+                            type="password"
+                            autoComplete="off"
+                            aria-label={gt`${{ provider: provider.providerId }} API key`}
+                            placeholder={
+                              draft.clearApiKey
+                                ? gt`Saved key will be removed on save`
+                                : gt`Leave blank to keep the saved key`
+                            }
+                            value={draft.apiKey}
+                            disabled={props.readOnly || savingProviderId !== null}
+                            onValueChange={(value) =>
+                              updateDraft({ apiKey: value, clearApiKey: false })
+                            }
+                          />
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            disabled={props.readOnly || savingProviderId !== null}
+                            onClick={() =>
+                              updateDraft(
+                                draft.clearApiKey
+                                  ? { clearApiKey: false }
+                                  : { apiKey: "", clearApiKey: true },
+                              )
+                            }
+                          >
+                            {draft.clearApiKey ? gt`Keep key` : gt`Clear key`}
+                          </Button>
+                        </div>
+                      ) : (
+                        <Input
+                          size="sm"
+                          type="password"
+                          autoComplete="off"
+                          aria-label={gt`${{ provider: provider.providerId }} API key`}
+                          placeholder={gt`API key or environment variable name`}
+                          value={draft.apiKey}
+                          disabled={props.readOnly || savingProviderId !== null}
+                          onValueChange={(value) =>
+                            updateDraft({ apiKey: value, clearApiKey: false })
+                          }
+                        />
+                      )
+                    ) : null}
                     <Input
                       size="sm"
                       type="password"
                       aria-label={gt`${{ provider: provider.providerId }} write-only headers JSON`}
-                      placeholder={gt`Write-only headers JSON, e.g. ${{ example: '{"Authorization":"Bearer …"}' }}`}
+                      placeholder={
+                        isOmp && provider.hasHeaders === true
+                          ? gt`Enter JSON to replace saved headers, or leave blank to keep them`
+                          : gt`Write-only headers JSON, e.g. ${{ example: '{"Authorization":"Bearer …"}' }}`
+                      }
                       value={draft.headers}
                       disabled={props.readOnly || savingProviderId !== null}
                       onValueChange={(value) => updateDraft({ headers: value })}
                     />
+                    {isOmp &&
+                    provider.current !== null &&
+                    draft.baseUrl.trim() !== provider.current.baseUrl &&
+                    (provider.hasApiKey === true || provider.hasHeaders === true) ? (
+                      <p className="text-3xs text-muted-foreground">
+                        <T>
+                          Changing the base URL removes the saved key and headers unless you enter
+                          replacements.
+                        </T>
+                      </p>
+                    ) : null}
                   </div>
                 );
               })}

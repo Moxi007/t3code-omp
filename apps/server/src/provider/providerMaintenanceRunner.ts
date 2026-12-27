@@ -9,6 +9,7 @@ import {
   type ServerProviderUpdatedPayload,
   type ServerProviderUpdateState,
 } from "@t3tools/contracts/server";
+import { recordVendorInstall } from "@t3tools/provider-core/server/vendorInstallReceipt";
 import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
@@ -780,7 +781,17 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                         }
                         yield* providerRegistry.prepareUpdate(sharingInstances);
                         yield* setRunningMessage(`Running ${describeCommand(command)}`);
-                        return yield* runMaintenanceCommand(command, setRunningMessage);
+                        const result = yield* runMaintenanceCommand(command, setRunningMessage);
+                        if (
+                          result.exitCode === 0 &&
+                          provider === "ohMyPi" &&
+                          command.lockKey === `${provider}-native`
+                        ) {
+                          yield* recordVendorInstall(fileSystem, command.executable).pipe(
+                            Effect.ignore({ log: true }),
+                          );
+                        }
+                        return result;
                       }),
                       ProviderInstallationGate.installingIdentity(fresh),
                       {

@@ -316,6 +316,9 @@ import {
   OrchestrationV2GetShellSnapshotError,
   OrchestrationV2CommandOutputError,
   OrchestrationV2GetThreadProjectionError,
+  OrchestrationV2OmpComposerError,
+  OrchestrationV2OmpComposerRequest,
+  OrchestrationV2OmpComposerResult,
   OrchestrationV2RpcSchemas,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadHandoff,
@@ -2562,6 +2565,12 @@ const WsOrchestrationV2SubscribePromptSuggestionRpc = Rpc.make(
   },
 );
 
+const WsOrchestrationV2OmpComposerRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.ompComposer, {
+  payload: OrchestrationV2OmpComposerRequest,
+  success: OrchestrationV2OmpComposerResult,
+  error: Schema.Union([OrchestrationV2OmpComposerError, EnvironmentAuthorizationError]),
+});
+
 const WsSubscribeTerminalMetadataRpc = Rpc.make(WS_METHODS.subscribeTerminalMetadata, {
   payload: Schema.Struct({}),
   success: TerminalMetadataStreamEvent,
@@ -3088,4 +3097,5 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2SubscribeThreadRpc,
   WsOrchestrationV2SubscribeCommandOutputRpc,
   WsOrchestrationV2SubscribePromptSuggestionRpc,
+  WsOrchestrationV2OmpComposerRpc,
 ).middleware(RpcScopeAuthorization);

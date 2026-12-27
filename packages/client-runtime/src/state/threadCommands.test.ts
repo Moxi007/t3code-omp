@@ -10,6 +10,8 @@ import {
 import {
   ORCHESTRATION_V2_WS_METHODS,
   type OrchestrationV2Command,
+  type OrchestrationV2OmpComposerRequest,
+  type OrchestrationV2OmpComposerResult,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadFamily,
 } from "@t3tools/contracts/orchestrationV2";
@@ -113,6 +115,9 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (optio
   readonly family?: (input: {
     threadId: ThreadId;
   }) => Effect.Effect<OrchestrationV2ThreadFamily, Error>;
+  readonly ompComposer?: (
+    input: OrchestrationV2OmpComposerRequest,
+  ) => Effect.Effect<OrchestrationV2OmpComposerResult, Error>;
 }) {
   const requests = yield* Queue.unbounded<{
     command: OrchestrationV2Command;
@@ -129,6 +134,8 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (optio
         }),
       [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: (input: { threadId: ThreadId }) =>
         options?.family?.(input) ?? Effect.die("unused"),
+      [ORCHESTRATION_V2_WS_METHODS.ompComposer]: (input: OrchestrationV2OmpComposerRequest) =>
+        options?.ompComposer?.(input) ?? Effect.die("unused"),
     },
   } as unknown as RpcSession);
   const session = yield* SubscriptionRef.make(
@@ -315,6 +322,43 @@ describe("history loading", () => {
       expect(first.command).toMatchObject({ type: "message.dispatch", threadId: THREAD_ID });
       expect(second.command).toMatchObject({ type: "run.interrupt", threadId: controlThreadId });
       expect(results.map((value) => value._tag)).toEqual(["Success", "Success", "Success"]);
+    }),
+  );
+});
+
+describe("OMP composer", () => {
+  it.effect("sends prediction input and loop commands through the environment RPC", () =>
+    Effect.gen(function* () {
+      const seen: OrchestrationV2OmpComposerRequest[] = [];
+      const h = yield* makeHarness({
+        ompComposer: (input) =>
+          Effect.sync(() => {
+            seen.push(input);
+            return input.type === "predict_word" ? { suffix: "lo" } : { loop: null };
+          }),
+      });
+      const target = { environmentId: ENVIRONMENT_ID, input: { threadId: THREAD_ID } };
+      const predicted = yield* h.commands.ompComposer.run(h.registry, {
+        ...target,
+        input: {
+          threadId: THREAD_ID,
+          instanceId: ProviderInstanceId.make("omp"),
+          type: "predict_word",
+          text: "hel",
+          cursor: 3,
+        },
+      });
+      expect(predicted).toEqual({ suffix: "lo" });
+      const loop = yield* h.commands.ompComposer.run(h.registry, {
+        ...target,
+        input: {
+          threadId: THREAD_ID,
+          instanceId: ProviderInstanceId.make("omp"),
+          type: "loop_status",
+        },
+      });
+      expect(loop).toEqual({ loop: null });
+      expect(seen.map((input) => input.type)).toEqual(["predict_word", "loop_status"]);
     }),
   );
 });

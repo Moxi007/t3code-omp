@@ -18,6 +18,7 @@ import { createModelCapabilities } from "@t3tools/shared/model";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -107,7 +108,20 @@ export function commandsFromOmp(entries: readonly (typeof Command.Type)[]): OmpC
   return { slashCommands, skills };
 }
 
-export function decodeOmpState(stdout: string) {
+export interface OmpState {
+  readonly commands: OmpCommands;
+  readonly active: string | undefined;
+  readonly levels: readonly string[] | undefined;
+  readonly thinking: string | undefined;
+}
+
+export interface OmpModelCatalog {
+  readonly models: ServerProviderModel[];
+  readonly windows: Map<string, number>;
+  readonly listed: boolean;
+}
+
+export function decodeOmpState(stdout: string): OmpState {
   let commands = commandsFromOmp([]);
   let active: string | undefined;
   let levels: readonly string[] | undefined;
@@ -125,12 +139,14 @@ export function decodeOmpState(stdout: string) {
   return { commands, active, levels, thinking };
 }
 
-export function ompModels(stdout: string, state: ReturnType<typeof decodeOmpState>) {
+function modelsFromOmpEntries(
+  entries: ReadonlyArray<unknown>,
+  state: Pick<OmpState, "active" | "levels" | "thinking">,
+) {
   const models: ServerProviderModel[] = [];
   const windows = new Map<string, number>();
   const seen = new Set<string>();
-  const listing = Option.getOrUndefined(decodeModels(stdout));
-  for (const entry of listing?.models ?? []) {
+  for (const entry of entries) {
     const model = Option.getOrUndefined(decodeModel(entry));
     if (!model?.provider.trim() || !model.id.trim()) continue;
     const slug = model.provider + "/" + model.id;
@@ -181,7 +197,15 @@ export function ompModels(stdout: string, state: ReturnType<typeof decodeOmpStat
       }),
     });
   }
-  return { models, windows, listed: listing !== undefined };
+  return { models, windows };
+}
+
+export function ompModels(stdout: string, state: OmpState): OmpModelCatalog {
+  const listing = Option.getOrUndefined(decodeModels(stdout));
+  return {
+    ...modelsFromOmpEntries(listing?.models ?? [], state),
+    listed: listing !== undefined,
+  };
 }
 
 const run = Effect.fn("Omp.probe")(function* (
@@ -233,13 +257,10 @@ export const probeOmpState = Effect.fn("Omp.state")(function* (
     : undefined;
 });
 
-export function ompSnapshot(
+export function ompSnapshotModels(
   settings: OmpSettings,
-  checkedAt: string,
-  probe: ProviderProbeResult,
-  catalog?: ReturnType<typeof ompModels>,
-  commands?: ReturnType<typeof commandsFromOmp>,
-): ServerProviderDraft {
+  catalog?: OmpModelCatalog,
+): ReadonlyArray<ServerProviderModel> {
   const models = catalog?.models.length
     ? catalog.models
     : [
@@ -251,6 +272,27 @@ export function ompSnapshot(
           capabilities: null,
         },
       ];
+  return providerModelsFromSettings(models, settings.customModels, null);
+}
+
+export function ompWorkspaceModelsFor(
+  machineModels: ReadonlyArray<ServerProviderModel>,
+  workspaceModels: ReadonlyArray<ServerProviderModel> | undefined,
+) {
+  if (workspaceModels === undefined) return { workspaceModelsPending: true };
+  return Equal.equals(workspaceModels, machineModels)
+    ? {}
+    : { models: workspaceModels, workspaceModels };
+}
+
+export function ompSnapshot(
+  settings: OmpSettings,
+  checkedAt: string,
+  probe: ProviderProbeResult,
+  catalog?: OmpModelCatalog,
+  commands?: ReturnType<typeof commandsFromOmp>,
+): ServerProviderDraft {
+  const models = ompSnapshotModels(settings, catalog);
   return {
     ...buildServerProvider({
       driver: OMP_PROVIDER,
@@ -268,13 +310,14 @@ export function ompSnapshot(
         auth:
           probe.auth.status === "authenticated" ? { ...probe.auth, canLogout: true } : probe.auth,
       },
-      models: providerModelsFromSettings(models, settings.customModels, null),
+      models,
       ...commands,
     }),
     setup: {
       canAuthenticate: probe.installed && settings.enabled,
-      canInstall: false,
+      canInstall: settings.binaryPath === "omp",
     },
+    configurableProviders: true,
     ...(probe.installed && settings.enabled
       ? { nativeSessions: { canList: true, canLoad: true, canResume: true, canDelete: true } }
       : {}),
@@ -354,4 +397,31 @@ export const checkOmpStatus = Effect.fn("Omp.checkStatus")(function* (
     catalog,
     state?.commands,
   );
+});
+
+// Lists the workspace's models and commands without touching a session. Models come from the same
+// CLI catalog as the machine snapshot so equal catalogs compare equal.
+export const discoverOmpWorkspace = Effect.fn("Omp.workspace")(function* (
+  settings: OmpSettings,
+  environment: NodeJS.ProcessEnv,
+  cwd: string,
+) {
+  const env = providerProbeEnvironment(environment);
+  const [listing, state] = yield* Effect.all(
+    [
+      run(settings.binaryPath, env, cwd, ["models", "--json", "--no-extensions"]).pipe(
+        Effect.timeout("15 seconds"),
+        Effect.option,
+      ),
+      probeOmpState(settings, env, cwd),
+    ],
+    { concurrency: 2 },
+  );
+  const catalog = ompModels(
+    Option.isSome(listing) && listing.value.code === 0 ? listing.value.stdout : "",
+    state ?? decodeOmpState(""),
+  );
+  const models =
+    state !== undefined && catalog.listed ? ompSnapshotModels(settings, catalog) : undefined;
+  return { state, models };
 });

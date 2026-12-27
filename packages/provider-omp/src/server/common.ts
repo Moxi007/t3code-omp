@@ -9,13 +9,23 @@ export function safeEpochDateTime(value: unknown): DateTime.Utc | undefined {
     : undefined;
 }
 
-export function approvalFlag(policy: ProviderAdapterRuntimePolicy) {
-  const unrestricted =
-    policy.runtimeMode === "full-access" &&
-    policy.approvalPolicy === undefined &&
-    policy.sandboxPolicy === undefined &&
-    (policy.maxRuntimeMode === undefined || policy.maxRuntimeMode === "full-access");
-  return unrestricted ? "--approval-mode=yolo" : "--approval-mode=always-ask";
+export function permitsToolOnce(policy: ProviderAdapterRuntimePolicy, fileChange: boolean) {
+  if (
+    policy.approvalPolicy !== undefined ||
+    policy.sandboxPolicy !== undefined ||
+    policy.interactionMode === "plan"
+  )
+    return false;
+  const allows = (mode: ProviderAdapterRuntimePolicy["runtimeMode"]) =>
+    mode === "full-access" || (mode === "auto-accept-edits" && fileChange);
+  return (
+    allows(policy.runtimeMode) &&
+    (policy.maxRuntimeMode === undefined || allows(policy.maxRuntimeMode))
+  );
+}
+
+export function ompLaunchApprovalMode(policy: ProviderAdapterRuntimePolicy): "yolo" | "always-ask" {
+  return permitsToolOnce(policy, false) ? "yolo" : "always-ask";
 }
 
 export function rewriteOmpSkills(text: string, skills: ReadonlySet<string>) {

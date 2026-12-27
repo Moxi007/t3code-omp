@@ -96,6 +96,41 @@ export interface McpProviderSessionConfig {
    * Only then should Settings offer sign-in for a failed startup.
    */
   readonly gatewaySignInRequired?: (server: string) => Effect.Effect<boolean>;
+  /**
+   * Agent-owned OAuth for T3-configured servers when the MCP gateway does not serve this
+   * session. Absent while the gateway handles sign-in injection itself, so an adapter cannot
+   * read or bypass T3's gateway tokens.
+   */
+  readonly mcpOAuth?: McpProviderSessionOAuth;
+  /** Shows a server's missing sign-in in the thread, when a run is active. */
+  readonly announceMcpSignIn?: (server: string) => Effect.Effect<void>;
+}
+
+/** Safe sign-in failures: never carries a URL, code, or token. */
+export interface McpProviderOAuthError {
+  readonly detail: string;
+  /** T3 refused where the server sends its sign-in; no other client may sign it in either. */
+  readonly untrusted?: boolean;
+}
+
+/**
+ * T3's MCP OAuth client for an agent-owned sign-in. The adapter starts and completes the flow
+ * through its own mcpSignIn, stores no token itself, and reads one only to authorize requests
+ * to a server the MCP gateway does not route.
+ */
+export interface McpProviderSessionOAuth {
+  readonly start: (
+    server: ResolvedMcpServer,
+  ) => Effect.Effect<{ readonly authorizationUrl: string }, McpProviderOAuthError>;
+  readonly complete: (
+    server: ResolvedMcpServer,
+    callbackUrl: string,
+  ) => Effect.Effect<void, McpProviderOAuthError>;
+  readonly accessToken: (
+    server: ResolvedMcpServer,
+    refused?: string,
+  ) => Effect.Effect<string | undefined>;
+  readonly holdsToken: (server: ResolvedMcpServer) => Effect.Effect<boolean>;
 }
 
 export function withAgentDeviceEnvironment(

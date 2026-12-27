@@ -490,6 +490,8 @@ export function SubagentTurnItemLink({
       status={item.status}
       driver={item.driver}
       title={formatSubagentDisplayTitle(item.title || background?.fallbackTitle || gt`Subagent`)}
+      agentRole={item.agentRole}
+      prompt={item.prompt}
       result={item.result}
       progress={item.progress}
       startedAt={item.startedAt}
@@ -497,7 +499,7 @@ export function SubagentTurnItemLink({
       threadId={background?.childThreadId ?? item.childThreadId}
       remote={item.remoteChild}
       onOpenThread={onOpenThread}
-      background={background ? { ...background, prompt: item.prompt } : undefined}
+      background={background}
     />
   );
 }
@@ -507,13 +509,14 @@ const SUBAGENT_DETAIL_PREVIEW_MAX_LENGTH = 2_048;
 function SubagentTimelineLink(props: {
   readonly background?:
     | {
-        readonly prompt: string;
         readonly action: ReactNode;
         readonly onOpen?: (() => void) | undefined;
       }
     | undefined;
   readonly parentRef: ScopedThreadRef;
   readonly subagentId: NodeId;
+  readonly agentRole?: string | undefined;
+  readonly prompt?: string | undefined;
   readonly providerInstanceId: ProviderInstanceId;
   readonly origin: OrchestrationV2Subagent["origin"];
   readonly driver: ProviderDriverKind;
@@ -565,8 +568,27 @@ function SubagentTimelineLink(props: {
   const result = (agent?.result ?? props.result)?.trim();
   const progress = (agent?.progress ?? props.progress)?.trim();
   const settled = SETTLED_SUBAGENT_STATUSES.has(status ?? liveStatus);
-  const rawDetail = settled ? result || progress : progress || result;
-  const detail = subagentCardDetail(rawDetail || props.background?.prompt.slice(0, 500));
+  const role = props.agentRole ?? agent?.agentRole;
+  const prompt = (props.prompt || agent?.prompt)?.slice(0, 500);
+  const activity = settled ? result || progress : progress || result;
+  const assignment = role && (!settled || !result) ? prompt : undefined;
+  const rawDetail = assignment || activity;
+  const detail = subagentCardDetail(rawDetail || (props.background ? prompt : null));
+  const roleBadge =
+    role && role !== props.title ? (
+      <span
+        dir="auto"
+        className="max-w-1/3 shrink-0 truncate rounded bg-muted px-1 text-2xs text-muted-foreground"
+      >
+        {role}
+      </span>
+    ) : null;
+  const toolProgress =
+    assignment && progress && progress !== detail ? (
+      <span className="max-w-1/5 shrink-0 truncate text-xs text-muted-foreground" dir="auto">
+        {progress}
+      </span>
+    ) : null;
   const failed = status === "failed";
   const timing = {
     status: liveStatus,
@@ -576,6 +598,8 @@ function SubagentTimelineLink(props: {
   const tooltip = (
     <SubagentTimelineTooltip
       {...props}
+      agentRole={role}
+      prompt={props.prompt || agent?.prompt}
       threadId={threadId}
       remote={remote}
       elapsed={
@@ -602,6 +626,7 @@ function SubagentTimelineLink(props: {
           render={
             <ThreadDetailsControl
               part="backgroundAgent"
+              multiline={Boolean(assignment && showDetail)}
               data-v2-item-type="subagent"
               aria-label={open && !action ? `${gt`Open subagent`}: ${props.title}` : undefined}
               aria-description={statusLabel}
@@ -617,20 +642,32 @@ function SubagentTimelineLink(props: {
             />
           }
         >
-          <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
+          <span
+            className={cn(
+              "flex min-w-0 flex-1 items-baseline gap-1.5",
+              assignment && "flex-wrap gap-y-0",
+            )}
+          >
             <span
               className={cn(
                 "truncate text-xs font-normal text-muted-foreground transition-colors group-hover/subagent:text-foreground",
-                showDetail && "sm:max-w-3/5 sm:shrink-0",
+                assignment ? "max-w-3/5" : showDetail && "sm:max-w-3/5 sm:shrink-0",
               )}
               dir={textDirection(props.title)}
             >
               {props.title}
             </span>
+            {roleBadge}
+            {toolProgress}
             {showDetail ? (
               <span
                 dir="auto"
-                className="truncate text-xs font-normal text-muted-foreground/60 max-sm:hidden"
+                className={cn(
+                  "truncate text-xs font-normal",
+                  assignment
+                    ? "basis-full text-muted-foreground"
+                    : "text-muted-foreground/60 max-sm:hidden",
+                )}
               >
                 {detail}
               </span>
@@ -675,6 +712,7 @@ function SubagentTimelineLink(props: {
         >
           {props.title}
         </span>
+        {roleBadge}
         {remote !== undefined ? (
           <span className="max-w-1/3 truncate text-muted-foreground">
             {gt`on ${{ environment: remote.label }}`}
@@ -684,7 +722,9 @@ function SubagentTimelineLink(props: {
           <span className="shrink-0 text-xs text-warning-foreground">{attention}</span>
         ) : detail !== null && detail !== props.title && detail !== statusLabel ? (
           <span className={cn("min-w-0 flex-1 truncate", failed && "text-destructive-foreground")}>
-            {detail.includes("/") && !detail.includes(" ") ? (
+            {assignment ? (
+              <span dir="auto">{detail}</span>
+            ) : detail.includes("/") && !detail.includes(" ") ? (
               <MiddleTruncate value={detail} showTitle={false} className="flex" />
             ) : (
               <ChatMarkdown
@@ -703,6 +743,7 @@ function SubagentTimelineLink(props: {
             )}
           </span>
         ) : null}
+        {toolProgress}
       </span>
     ),
     trailing: (
@@ -791,6 +832,8 @@ function SubagentTimelineTooltip(
       driver={props.remote === undefined ? props.driver : undefined}
       elapsed={props.elapsed}
       status={props.status}
+      agentRole={props.agentRole}
+      prompt={props.prompt}
       result={props.result}
       progress={props.progress}
       parentThread={parent}

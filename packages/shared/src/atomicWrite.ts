@@ -34,6 +34,8 @@ const replacedMode = (fs: FileSystem.FileSystem, targetPath: string) =>
 export const writeFileStringAtomically = <E = never, R = never>(input: {
   readonly filePath: string;
   readonly contents: string | Iterable<string>;
+  /** Restrict the replacement before publishing it, even if an existing file is readable by others. */
+  readonly ownerOnly?: boolean;
   /** Runs once the new contents are on disk; a failure leaves the target untouched. */
   readonly beforeRename?: Effect.Effect<void, E, R>;
 }) =>
@@ -80,7 +82,10 @@ export const writeFileStringAtomically = <E = never, R = never>(input: {
             if (batchLength > 0) yield* file.writeAll(encoder.encode(batch.join("")));
           }
           if (platform !== "win32") {
-            yield* fs.chmod(tempPath, yield* replacedMode(fs, targetPath));
+            yield* fs.chmod(
+              tempPath,
+              input.ownerOnly ? 0o600 : yield* replacedMode(fs, targetPath),
+            );
           }
           yield* file.sync;
         }),

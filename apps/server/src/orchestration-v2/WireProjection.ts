@@ -105,6 +105,7 @@ function computeCheckpointFilesTotal(
 
 type CompactableSubagent = {
   readonly status: OrchestrationV2Subagent["status"];
+  readonly agentRole?: string | undefined;
   readonly title: string | null;
   readonly prompt: string;
   readonly progress?: string | undefined;
@@ -119,7 +120,8 @@ function compactSettledSubagentBodies<T extends CompactableSubagent>(value: T): 
   const hasFallbackText = Boolean(value.result?.trim() || value.progress?.trim());
   let nextPrompt = value.prompt;
   let nextPromptOmitted = value.promptOmitted;
-  if (hasTitle && hasFallbackText) {
+  // Role-labelled tasks keep a bounded assignment preview alongside tool activity.
+  if (hasTitle && hasFallbackText && !value.agentRole) {
     if (value.prompt.length > 0) {
       nextPrompt = "";
       nextPromptOmitted = true;

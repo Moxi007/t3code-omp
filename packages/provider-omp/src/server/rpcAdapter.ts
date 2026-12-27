@@ -20,6 +20,7 @@ import {
   promptSuggestionSource,
 } from "@t3tools/provider-core/server/promptSuggestion";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
+import { makeComposerControls } from "./composer.ts";
 import type { ProviderThreadId } from "@t3tools/contracts/baseSchemas";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import * as DateTime from "effect/DateTime";
@@ -37,6 +38,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { ProviderMcpSignInError } from "@t3tools/contracts/provider";
 import { isUnsupportedOmpCommand, rewriteOmpSkills, safeEpochDateTime } from "./common.ts";
 import {
   makeOmpBackgroundCompaction,
@@ -147,6 +149,7 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
             policy,
             config,
             mcpSessions,
+            host.snapshotMcpApp,
           ).pipe(
             Effect.provideService(SecureRandom.SecureRandom, random),
             Effect.provideService(FileSystem.FileSystem, fs),
@@ -307,12 +310,20 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
         });
 
         // Each RPC prompt with streamingBehavior has a correlated prompt_result,
-        // including a cancellation when OMP drops a queued steer unread.
-        const steers = new Map<string, Adapter.ProviderAdapterSteerInput>();
-        function steerStatus(id: string, status: "pending" | "completed" | "cancelled") {
-          const input = steers.get(id);
-          if (!input) return;
-          if (status !== "pending") steers.delete(id);
+        // including an abort when OMP drops a queued steer unread.
+        interface PendingOmpSteer {
+          readonly input: Adapter.ProviderAdapterSteerInput;
+          readonly sentText: string;
+          readonly contextEntries: ReadonlyArray<{ readonly key: string; readonly text: string }>;
+          accepted: boolean;
+          sendFailed: boolean;
+        }
+        const steers = new Map<string, PendingOmpSteer>();
+        function emitSteerStatus(
+          input: Adapter.ProviderAdapterSteerInput,
+          status: "pending" | "completed" | "cancelled",
+          atPromptStart = false,
+        ) {
           emit({
             type: "steer.updated",
             driver,
@@ -320,9 +331,40 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
             runId: input.runId,
             messageId: input.message.messageId,
             status,
+            ...(atPromptStart ? { atPromptStart: true } : {}),
           });
         }
+        function markSteerAccepted(
+          turn: OmpTurn,
+          pending: PendingOmpSteer,
+          now: DateTime.Utc,
+          atPromptStart: boolean,
+        ) {
+          if (pending.accepted) return;
+          pending.accepted = true;
+          for (const entry of pending.contextEntries) deliveredContext.set(entry.key, entry.text);
+          if (pending.input.message.delegatedCompletion === undefined) {
+            turn.lastSteer = pending.input.message;
+          }
+          if (atPromptStart) turn.flushStreamedParts(now);
+          emitSteerStatus(pending.input, "completed", atPromptStart);
+        }
+        function acceptQueuedSteer(turn: OmpTurn, message: unknown, now: DateTime.Utc) {
+          const candidates = [...steers.values()].filter((s) => !s.accepted && !s.sendFailed);
+          if (candidates.length === 0) return;
+          const incomingText = contentText(field(message, "content")).trim();
+          const matched =
+            candidates.find((c) => c.sentText === incomingText) ??
+            (field(message, "attribution") !== "agent" ? candidates[0] : undefined);
+          if (matched) markSteerAccepted(turn, matched, now, true);
+        }
         let dead = false;
+        const composer = makeComposerControls({
+          threadId,
+          instanceId,
+          suggestions,
+          live: () => (dead || thread?.appThreadId !== threadId ? undefined : rpc),
+        });
         let generation = 0;
         let supportsPromptPrediction = true;
         const deliveredContext = new Map<string, string>();
@@ -441,6 +483,7 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
           }
           if (state !== undefined) {
             recordAutoCompact(sessionId, state);
+            if (field(state, "loop") !== undefined) composer.updateLoop(field(state, "loop"));
           }
           const boundary = !disconnected && turn.lastAnswer ? yield* checkpoint() : undefined;
           const leafId = cursor;
@@ -459,7 +502,7 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
           const usedTokens = field(context, "tokens");
           const maxTokens = field(context, "contextWindow");
           const autoCompactThreshold = currentThreshold(sessionId);
-          for (const id of steers.keys()) steerStatus(id, "cancelled");
+          steers.clear();
           turn.flush(now);
           if (!disconnected) {
             if (backfillFibers.size > 0) {
@@ -542,6 +585,7 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
               }),
             });
           else emit({ type: "turn.terminal", ...common, status, failure: null });
+          if (disconnected) composer.updateLoop(null);
           if (disconnected && !broken) {
             dead = true;
             yield* rpc.terminate;
@@ -584,6 +628,10 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
             return;
           }
           const now = yield* DateTime.now;
+          if (frame.type === "loop_updated") {
+            composer.updateLoop(frame.loop);
+            return;
+          }
           if (frame.type === "goal_updated") {
             syncGoal(ompGoalFromValue(frame), now);
             return;
@@ -681,7 +729,31 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
           }
           if (frame.type === "prompt_result") {
             if (typeof frame.id === "string" && steers.has(frame.id)) {
-              steerStatus(frame.id, frame.status === "aborted" ? "cancelled" : "completed");
+              const pending = steers.get(frame.id)!;
+              steers.delete(frame.id);
+              if (pending.sendFailed) {
+                if (!pending.accepted) {
+                  emitSteerStatus(
+                    pending.input,
+                    pending.input.requeuedIfUnread === true ? "cancelled" : "completed",
+                  );
+                }
+                if (turn.result && turn.result.sessionSettled !== false && !steers.size) {
+                  yield* finish(turn);
+                }
+                return;
+              }
+              if (!pending.accepted) {
+                if (
+                  frame.status === "completed" ||
+                  (frame.status === "error" && frame.agentInvoked !== false)
+                ) {
+                  markSteerAccepted(turn, pending, now, false);
+                }
+                // If status === "aborted" (or failed before agent invocation), OMP dropped the steer unread:
+                // leave the T3 turn item `pending` so Orchestrator.requeueUnreadSteers either requeues it
+                // after the turn ends or cancels it with a notice if Stop was pressed (matching Codex/Claude).
+              }
               if (frame.status === "error" && turn.result)
                 turn.result = { ...turn.result, status: "error", error: frame.error };
               if (
@@ -713,6 +785,13 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
           } else if (frame.type === "rpc_frame_error") {
             return yield* protocol("OMP exceeded the negotiated RPC frame limit.");
           } else {
+            if (
+              frame.type === "message_start" &&
+              field(frame.message, "role") === "user" &&
+              field(frame.message, "steering") === true
+            ) {
+              acceptQueuedSteer(turn, frame.message, now);
+            }
             turn.handle(frame, now);
             if (
               frame.type === "message_end" &&
@@ -783,7 +862,10 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
             current?.refreshGatewayTools && appThread
               ? yield* current.refreshGatewayTools(appThread)
               : current;
-          if (connection.matches(policy, config)) return false;
+          if (connection.matches(policy, config)) {
+            connection.policy = policy;
+            return false;
+          }
           generation++;
           yield* sample(threadId, null);
           dead = true;
@@ -796,6 +878,7 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
             ),
           );
           ({ rpc, apply, sessionId } = connection);
+          composer.updateLoop(null);
           requests = makeOmpRequests(open, rpc, connection.scope, ids, emit, {
             fs,
             path,
@@ -871,7 +954,10 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
                 .request({ type: "get_state" }, 5_000)
                 .pipe(Effect.orElseSucceed(() => undefined));
             }
-            if (loadedState !== undefined) recordAutoCompact(sessionId, loadedState);
+            if (loadedState !== undefined) {
+              recordAutoCompact(sessionId, loadedState);
+              composer.updateLoop(field(loadedState, "loop"));
+            }
             initialId = undefined;
             if (!sessionId) return yield* protocol("Missing OMP session ID.");
             const now = yield* DateTime.now;
@@ -905,6 +991,7 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
               goal: nextGoal,
               ...(reset ? { nativeConversationHeadRef: null, contextUsage: null } : {}),
             };
+            yield* connection.mcp.bindThread(thread.id);
             return thread;
           },
           (effect) =>
@@ -1064,10 +1151,14 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
                 ? undefined
                 : yield* payload(effectiveMessage, input.appContext);
             const now = yield* DateTime.now;
-            const turn = Object.assign(makeOmpTurn(input, instanceId, ids, now, emit), {
-              sent: yield* Deferred.make<void>(),
-            });
+            const turn = Object.assign(
+              makeOmpTurn(input, instanceId, ids, now, emit, connection.mcp),
+              {
+                sent: yield* Deferred.make<void>(),
+              },
+            );
             if (isPureNativeResume) turn.isNativeResume = true;
+            yield* connection.mcp.announcePendingSignIns;
             if (input.onPromptOffer) yield* input.onPromptOffer;
             active = turn;
             providerSession = { ...providerSession, model: input.modelSelection.model };
@@ -1269,6 +1360,90 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
             ),
         );
 
+        const appConnection = Effect.fn("Omp.mcpConnection")(function* (
+          target: OrchestrationV2ProviderThread,
+          server: string,
+        ) {
+          if (
+            !matches(target) ||
+            target.appThreadId !== threadId ||
+            target.providerSessionId !== providerSessionId ||
+            server === "t3-code"
+          )
+            return yield* protocol(
+              "This MCP server has no active connection for this conversation.",
+            );
+          return connection.mcp;
+        });
+        const mcpApps: Adapter.ProviderAdapterMcpApps = {
+          listTools: Effect.fn("Omp.listAppTools")(function* ({ providerThread, server }) {
+            const bridge = yield* appConnection(providerThread, server);
+            return bridge.listTools(server).map(({ name, inputSchema, _meta, annotations }) => ({
+              name,
+              inputSchema: inputSchema ?? {},
+              _meta,
+              annotations,
+            }));
+          }),
+          callTool: Effect.fn("Omp.callAppTool")(function* ({
+            providerThread,
+            server,
+            tool,
+            arguments: args,
+          }) {
+            const bridge = yield* appConnection(providerThread, server);
+            const result = yield* bridge
+              .callAppTool(server, tool, args)
+              .pipe(Effect.mapError((cause) => protocol("OMP MCP App tool call failed.", cause)));
+            return {
+              content: Array.isArray(result.content) ? result.content : [],
+              ...(result.structuredContent === undefined
+                ? {}
+                : { structuredContent: result.structuredContent }),
+              ...(result._meta === undefined ? {} : { _meta: result._meta }),
+              isError: result.isError === true,
+            };
+          }),
+          readResource: Effect.fn("Omp.readAppResource")(function* ({
+            providerThread,
+            server,
+            uri,
+          }) {
+            const bridge = yield* appConnection(providerThread, server);
+            return yield* bridge
+              .readAppResource(server, uri)
+              .pipe(
+                Effect.mapError((cause) => protocol("OMP MCP App resource read failed.", cause)),
+              );
+          }),
+        };
+        const signInError = (server: string) => (error: { readonly detail?: string | undefined }) =>
+          new ProviderMcpSignInError({
+            server,
+            detail: error.detail ?? "Oh My Pi could not connect to the MCP server.",
+          });
+        const mcpSignIn: Adapter.ProviderAdapterMcpSignIn = {
+          start: ({ providerThread, server }) =>
+            appConnection(providerThread, server).pipe(
+              Effect.flatMap((bridge) =>
+                bridge.startSignIn(server).pipe(Effect.mapError(signInError(server))),
+              ),
+            ),
+          complete: ({ providerThread, server, callbackUrl }) =>
+            appConnection(providerThread, server).pipe(
+              Effect.flatMap((bridge) =>
+                bridge
+                  .completeSignIn(server, callbackUrl)
+                  .pipe(Effect.mapError(signInError(server))),
+              ),
+            ),
+          reconnect: ({ providerThread, server }) =>
+            appConnection(providerThread, server).pipe(
+              Effect.flatMap((bridge) =>
+                bridge.reconnect(server).pipe(Effect.mapError(signInError(server))),
+              ),
+            ),
+        };
         const runtime: Adapter.ProviderAdapterSessionRuntime = {
           driver,
           instanceId,
@@ -1277,10 +1452,13 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
             return providerSession;
           },
           canResumeAfterRestart: true,
+          reportsSteerAcceptance: true,
           events: Stream.fromQueue(events),
           backgroundTasksEndWithProcess: true,
           getModelContextWindow: (selection) => options.windows.get(selection.model),
           hasPendingBackgroundWork: Effect.sync(() => active?.backgroundWorkPending === true),
+          // A paused or armed loop lives in the RPC process, never in the transcript.
+          holdsSkillHooks: Effect.sync(() => composer.hasLoop),
           ensureThread: (input) => admission.withPermit(activate(input)),
           resumeThread: (input) =>
             admission.withPermit(
@@ -1360,6 +1538,9 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
             ),
           discardPreparedCompaction: (prepared) => compaction.discard(prepared),
           respondToRuntimeRequest: (input) => requests.respond(input),
+          mcpApps,
+          mcpSignIn,
+          ompComposer: composer.request,
           applyModelSelection: Effect.fn("Omp.applyModel")(
             function* ({
               providerThread,
@@ -1434,13 +1615,7 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
               return;
             }
             const turn = active;
-            if (
-              !turn ||
-              turn.turn.id !== input.providerTurnId ||
-              turn.interrupted ||
-              turn.result ||
-              input.modelSelection
-            )
+            if (!turn || turn.turn.id !== input.providerTurnId || turn.interrupted || turn.result)
               return yield* new Adapter.ProviderAdapterSteerDeclinedError({
                 driver,
                 providerThreadId: input.providerThread.id,
@@ -1458,8 +1633,15 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
               });
             const id = `steer:${input.message.messageId}`;
             turn.sessionSettledSeen = false;
-            steers.set(id, input);
-            steerStatus(id, "pending");
+            const pending: PendingOmpSteer = {
+              input,
+              sentText: data.message.trim(),
+              contextEntries: entries,
+              accepted: false,
+              sendFailed: false,
+            };
+            steers.set(id, pending);
+            emitSteerStatus(input, "pending");
             const reply = yield* request({
               type: "prompt",
               streamingBehavior: "steer",
@@ -1467,12 +1649,18 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
               ...data,
             }).pipe(
               Effect.onError(() =>
-                Queue.offer(rpc.events, {
-                  type: "prompt_result",
-                  id,
-                  status: "aborted",
-                  sessionSettled: true,
-                }).pipe(Effect.asVoid),
+                Effect.sync(() => {
+                  pending.sendFailed = true;
+                }).pipe(
+                  Effect.andThen(
+                    Queue.offer(rpc.events, {
+                      type: "prompt_result",
+                      id,
+                      status: "aborted",
+                      sessionSettled: true,
+                    }).pipe(Effect.asVoid),
+                  ),
+                ),
               ),
             );
             if (field(reply, "agentInvoked") === false)
@@ -1482,8 +1670,6 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
                 status: "completed",
                 sessionSettled: true,
               });
-            turn.lastSteer = input.message;
-            for (const entry of entries) deliveredContext.set(entry.key, entry.text);
           }),
           interruptTurn: Effect.fn("Omp.interrupt")(function* ({
             providerTurnId,
@@ -1748,6 +1934,7 @@ export const makeOmpRpcAdapter = Effect.fn("Omp.rpcAdapter")(function* (
                 createdAt: now,
                 updatedAt: now,
               };
+              yield* connection.mcp.bindThread(thread.id);
               return thread;
             },
             (effect) => admission.withPermit(effect),

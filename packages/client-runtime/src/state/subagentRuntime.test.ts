@@ -37,6 +37,13 @@ function subagent(overrides: Partial<ProjectedSubagent> = {}): ProjectedSubagent
   };
 }
 
+it("preserves the assigned role without replacing the task name with it", () => {
+  const [agent] = projectedSubagentsToRuntime([
+    subagent({ title: "CheckUsage", agentRole: "scout", progress: "grep" }),
+  ]);
+  expect(agent).toMatchObject({ title: "CheckUsage", role: "scout", progress: "grep" });
+});
+
 const member = (
   overrides: Partial<OrchestrationV2SubagentWorkflow["agents"][number]> = {},
 ): OrchestrationV2SubagentWorkflow["agents"][number] => ({

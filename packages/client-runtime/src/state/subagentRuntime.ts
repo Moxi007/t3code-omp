@@ -281,6 +281,7 @@ export function projectedSubagentsToRuntime(
   subagents: ReadonlyArray<{
     readonly id: string;
     readonly title: string | null;
+    readonly agentRole?: string | undefined;
     readonly prompt: string;
     readonly model: string | null;
     readonly status: OrchestrationV2Subagent["status"];
@@ -303,7 +304,7 @@ export function projectedSubagentsToRuntime(
       id: subagent.id,
       kind: workflow === undefined ? "subagent" : "workflow",
       title: subagent.title ?? promptTitle(subagent.prompt),
-      role: null,
+      role: subagent.agentRole ?? null,
       model: subagent.model,
       effort: null,
       status: subagent.status,

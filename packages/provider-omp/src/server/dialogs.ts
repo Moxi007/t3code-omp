@@ -1,4 +1,5 @@
 import type { OrchestrationV2UserInputQuestion } from "@t3tools/contracts/orchestrationV2";
+import type { ProviderApprovalOption } from "@t3tools/contracts/providerPolicy";
 import type { ProviderAdapterRuntimeRequestResponseInput } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Predicate from "effect/Predicate";
 
@@ -7,6 +8,7 @@ export type OmpDialog = (
       kind: "approval";
       requestKind: "command" | "file-change";
       title: string;
+      readonly options?: ReadonlyArray<ProviderApprovalOption> | undefined;
       readonly isPlanApproval?: true | undefined;
       readonly planFilePath?: string | undefined;
       readonly planPreview?: string | undefined;
@@ -69,14 +71,16 @@ const FILE_CHANGE_TOOLS: Readonly<Record<string, true>> = {
   ast_edit: true,
 };
 
-function approvalRequestKind(title: string): "command" | "file-change" {
+export function approvalToolName(title: string): string | undefined {
   const raw = title.trim();
   const confirmTool = /^Allow (\S+)\?$/.exec(raw)?.[1];
-  if (confirmTool !== undefined) {
-    return Object.hasOwn(FILE_CHANGE_TOOLS, confirmTool) ? "file-change" : "command";
-  }
+  if (confirmTool !== undefined) return confirmTool;
   const firstLine = raw.split(/\r?\n/, 1)[0] ?? "";
-  const tool = /^Allow tool:\s*(.+)$/.exec(firstLine.trim())?.[1]?.trim();
+  return /^Allow tool:\s*(.+)$/.exec(firstLine.trim())?.[1]?.trim() || undefined;
+}
+
+function approvalRequestKind(title: string): "command" | "file-change" {
+  const tool = approvalToolName(title);
   return tool !== undefined && Object.hasOwn(FILE_CHANGE_TOOLS, tool) ? "file-change" : "command";
 }
 
@@ -133,6 +137,10 @@ function planApproval(id: string, title: string, planFilePath: string | undefine
     kind: "approval",
     requestKind: "command",
     title,
+    options: [
+      { decision: "accept", label: PLAN_APPROVE },
+      { decision: "decline", label: PLAN_REFINE },
+    ],
     isPlanApproval: true,
     ...(planFilePath !== undefined ? { planFilePath } : {}),
     ...(planPreview !== undefined ? { planPreview } : {}),
@@ -153,16 +161,39 @@ function planApproval(id: string, title: string, planFilePath: string | undefine
   };
 }
 
+function approvalOptions(
+  choices: ApprovalChoices,
+): ReadonlyArray<ProviderApprovalOption> | undefined {
+  if (choices.session === undefined && choices.grant === undefined) {
+    return [
+      { decision: "accept", label: choices.once },
+      { decision: "decline", label: choices.deny },
+    ];
+  }
+  if (choices.always !== undefined) {
+    return [
+      { decision: "accept", label: choices.once },
+      { decision: "acceptForSession", label: choices.session ?? choices.grant! },
+      { decision: "acceptAlways", label: choices.always },
+      { decision: "decline", label: choices.deny },
+    ];
+  }
+  // Omit options for standard session-grant selects so Web/Mobile keep localized default labels.
+  return undefined;
+}
+
 function approveSelect(
   id: string,
   title: string,
   rawTitle: string,
   choices: ApprovalChoices,
 ): OmpDialog {
+  const options = approvalOptions(choices);
   return {
     kind: "approval",
     requestKind: approvalRequestKind(rawTitle),
     title,
+    ...(options === undefined ? {} : { options }),
     respond: (input) => {
       switch (input.decision) {
         case "accept":
@@ -219,6 +250,10 @@ function parseConfirm(id: string, frame: Record<string, unknown>): OmpDialog | u
     kind: "approval",
     requestKind: approvalRequestKind(rawTitle),
     title: fullTitle,
+    options: [
+      { decision: "accept", label: "Approve" },
+      { decision: "decline", label: "Deny" },
+    ],
     respond: (input) => {
       switch (input.decision) {
         case "accept":

@@ -439,3 +439,57 @@ it("formats subagent tooltip previews as plain text and hides completion placeho
   const placeholderTooltip = await waitForTooltip("Placeholder child");
   expect(placeholderTooltip).not.toContain("Child task ended with status completed");
 });
+
+it("shows native task title, role, assignment, progress and hover card without native title attributes", async () => {
+  setup();
+  const projection = makeThreadProjectionFixture();
+  state.projection = {
+    ...projection,
+    subagents: [
+      {
+        id: NodeId.make("omp-check-usage"),
+        threadId: projection.thread.id,
+        runId: null,
+        parentNodeId: NodeId.make("parent"),
+        origin: "provider_native",
+        createdBy: "agent",
+        driver: "ohMyPi",
+        providerInstanceId: projection.thread.providerInstanceId,
+        providerThreadId: null,
+        childThreadId: ThreadId.make("omp-check-usage-thread"),
+        nativeTaskRef: null,
+        agentRole: "scout",
+        prompt: "Check quota window resets",
+        title: "CheckUsage",
+        model: null,
+        status: "running",
+        progress: "grep",
+        result: null,
+        startedAt: projection.thread.updatedAt,
+        completedAt: null,
+        updatedAt: projection.thread.updatedAt,
+      },
+    ],
+  };
+  await using screen = await render(
+    <ThreadRelationshipsPanel
+      environmentId={environmentId}
+      threadId={projection.thread.id}
+      showLineage
+      showSideChats
+    />,
+  );
+  const row = screen.getByRole("button", { name: /CheckUsage/ });
+  for (const text of ["CheckUsage", "scout"]) {
+    await expect.element(row.getByText(text, { exact: true })).toBeVisible();
+  }
+  expect(row.element().closest("li")?.querySelector("[title]")).toBeNull();
+  await row.hover();
+  await vi.waitFor(() => {
+    const popup = document.querySelector("[data-slot='tooltip-popup']");
+    expect(popup?.textContent).toContain("CheckUsage");
+    expect(popup?.textContent).toContain("scout");
+    expect(popup?.textContent).toContain("Check quota window resets");
+    expect(popup?.textContent).toContain("grep");
+  });
+});

@@ -218,6 +218,18 @@ export interface ComposerPromptEditorHandle {
   isCaretOnVisualEdge: (edge: "start" | "end") => boolean;
 }
 
+export type ComposerWordPrediction = {
+  /** Thread/instance target; a change drops ghost text and stale replies from the old target. */
+  readonly key: string;
+  predict: (input: { text: string; cursor: number }) => Promise<string | null>;
+  feedback: (input: {
+    text: string;
+    cursor: number;
+    suggestion: string;
+    accepted: boolean;
+  }) => void;
+};
+
 export interface ComposerPromptEditorProps {
   draftKey?: string;
   /** The value is a question answer that temporarily replaces the draft. */
@@ -271,6 +283,8 @@ export interface ComposerPromptEditorProps {
     event: React.ClipboardEvent<HTMLElement>,
     readClipboard: (plainTextOnly: boolean) => PastedComposerClipboard,
   ) => void;
+  /** Ghost-text word completion at the caret; absent when the provider or setting is off. */
+  wordPrediction?: ComposerWordPrediction | undefined;
   editorRef: React.RefObject<ComposerPromptEditorHandle | null>;
 }
 
@@ -1093,6 +1107,55 @@ const ComposerImeSelectAll = Extension.create({
   },
 });
 
+const WORD_PREDICTION_DEBOUNCE_MS = 150;
+
+type WordPredictionState = { suggestion: string; pos: number } | null;
+const WordPredictionPluginKey = new PluginKey<WordPredictionState>("composer-word-prediction");
+
+/** Draws the predicted suffix after the caret without putting it in the document. */
+const ComposerWordPredictionExtension = Extension.create({
+  name: "composer-word-prediction",
+  addProseMirrorPlugins() {
+    return [
+      new Plugin<WordPredictionState>({
+        key: WordPredictionPluginKey,
+        state: {
+          init: () => null,
+          apply: (tr, value) => {
+            const next = tr.getMeta(WordPredictionPluginKey) as WordPredictionState | undefined;
+            if (next !== undefined) return next;
+            if (tr.docChanged || tr.selectionSet) return null;
+            return value;
+          },
+        },
+        props: {
+          decorations: (state) => {
+            const active = WordPredictionPluginKey.getState(state);
+            if (active == null) return DecorationSet.empty;
+            return DecorationSet.create(state.doc, [
+              Decoration.widget(
+                active.pos,
+                () => {
+                  const ghost = document.createElement("span");
+                  ghost.className =
+                    "pointer-events-none select-none whitespace-pre-wrap text-muted-foreground/60";
+                  ghost.dataset.composerWordPrediction = "true";
+                  ghost.setAttribute("data-testid", "composer-word-prediction");
+                  ghost.setAttribute("aria-hidden", "true");
+                  ghost.contentEditable = "false";
+                  ghost.textContent = active.suggestion;
+                  return ghost;
+                },
+                { side: 1, ignoreSelection: true },
+              ),
+            ]);
+          },
+        },
+      }),
+    ];
+  },
+});
+
 const ChipSelectionPluginKey = new PluginKey<DecorationSet>("composer-chip-range-selection");
 
 /** Highlights chips inside a text selection; their node views draw no native highlight. */
@@ -1310,6 +1373,7 @@ function createComposerExtensions(richText: boolean) {
     ComposerModelExtension,
     ComposerCitationExtension,
     ComposerContextReferenceExtension,
+    ComposerWordPredictionExtension,
     ComposerChipSelectionExtension,
     ComposerImeSelectAll,
     ...(richText
@@ -1432,6 +1496,7 @@ function ComposerPromptEditorTiptapInner(
     onCitationDraftSave,
     citationVoiceDraft,
     onPaste,
+    wordPrediction,
     editorRef,
     restoreFocusRef,
   } = props;
@@ -1451,6 +1516,7 @@ function ComposerPromptEditorTiptapInner(
     onPageScrollRelease,
     isPathQueryActive,
     importContextFragment,
+    wordPrediction,
   }));
 
   const { environmentId } = use(ComposerContextActionsContext);
@@ -1516,6 +1582,93 @@ function ComposerPromptEditorTiptapInner(
     onSubmitAndSend: onCitationSubmitAndSend ?? (() => false),
   };
 
+  const wordSuggestionRef = useRef<{
+    suggestion: string;
+    text: string;
+    cursor: number;
+    pos: number;
+    key: string;
+    feedback: ComposerWordPrediction["feedback"];
+  } | null>(null);
+  const wordRequestRef = useRef(0);
+  const wordDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancelWordPredictionTimer = () => {
+    if (wordDebounceTimerRef.current !== null) {
+      clearTimeout(wordDebounceTimerRef.current);
+      wordDebounceTimerRef.current = null;
+    }
+  };
+
+  const clearWordSuggestion = (
+    view: EditorView | null,
+    options?: { readonly feedback?: boolean; readonly dispatch?: boolean },
+  ) => {
+    cancelWordPredictionTimer();
+    wordRequestRef.current++;
+    const active = wordSuggestionRef.current;
+    wordSuggestionRef.current = null;
+    if (
+      options?.dispatch !== false &&
+      view !== null &&
+      !view.isDestroyed &&
+      WordPredictionPluginKey.getState(view.state) !== null
+    ) {
+      view.dispatch(view.state.tr.setMeta(WordPredictionPluginKey, null));
+    }
+    if (active !== null && options?.feedback === true) {
+      active.feedback({
+        text: active.text,
+        cursor: active.cursor,
+        suggestion: active.suggestion,
+        accepted: false,
+      });
+    }
+  };
+
+  const requestWordPrediction = (view: EditorView, text: string, cursor: number) => {
+    cancelWordPredictionTimer();
+    const prediction = readCallbacks().wordPrediction;
+    const generation = ++wordRequestRef.current;
+    if (prediction === undefined || literalText || text.length === 0) return;
+    wordDebounceTimerRef.current = setTimeout(() => {
+      wordDebounceTimerRef.current = null;
+      if (generation !== wordRequestRef.current) return;
+      if (readCallbacks().wordPrediction?.key !== prediction.key) return;
+      if (view.isDestroyed || !view.editable || view.composing) return;
+      void Promise.resolve(prediction.predict({ text, cursor }))
+        .then((suffix) => {
+          if (generation !== wordRequestRef.current) return;
+          if (readCallbacks().wordPrediction?.key !== prediction.key) return;
+          if (suffix === null || suffix.length === 0) return;
+          if (view.isDestroyed || !view.editable || view.composing) return;
+          const selection = view.state.selection;
+          if (!selection.empty) return;
+          const map = serializeEditorDoc(view.state.doc);
+          if (map.value !== text) return;
+          const currentCursor = flatToMarkdown(map, pmToFlat(map, selection.from));
+          if (currentCursor !== cursor) return;
+          wordSuggestionRef.current = {
+            suggestion: suffix,
+            text,
+            cursor,
+            pos: selection.from,
+            key: prediction.key,
+            feedback: prediction.feedback,
+          };
+          view.dispatch(
+            view.state.tr.setMeta(WordPredictionPluginKey, {
+              suggestion: suffix,
+              pos: selection.from,
+            }),
+          );
+        })
+        .catch(() => {
+          // A failed prediction is no ghost text, not an error to show while typing.
+        });
+    }, WORD_PREDICTION_DEBOUNCE_MS);
+  };
+
   const handleEditorChange = (updated: TiptapEditor, transaction: Transaction) => {
     const map = serializeEditorDoc(updated.state.doc);
     const contextIds = literalText ? [] : [...map.contextIds];
@@ -1541,8 +1694,19 @@ function ComposerPromptEditorTiptapInner(
       previousSnapshot.contextIds.length === contextIds.length &&
       previousSnapshot.contextIds.every((id, index) => id === contextIds[index])
     );
-    if (isApplyingControlledUpdateRef.current || transaction.getMeta(SILENT_SELECTION_META)) return;
+    if (isApplyingControlledUpdateRef.current || transaction.getMeta(SILENT_SELECTION_META)) {
+      clearWordSuggestion(updated.view, { dispatch: false });
+      return;
+    }
     if (!snapshotChanged) {
+      if (
+        wordSuggestionRef.current !== null &&
+        (WordPredictionPluginKey.getState(updated.state) == null ||
+          !updated.state.selection.empty ||
+          updated.state.selection.from !== wordSuggestionRef.current.pos)
+      ) {
+        clearWordSuggestion(updated.view, { feedback: true, dispatch: false });
+      }
       if (didComposerSelectionChangeVisibly(previousSelectionRange, nextSelectionRange)) {
         readCallbacks().onVisibleSelectionChange?.();
       }
@@ -1551,6 +1715,12 @@ function ComposerPromptEditorTiptapInner(
     // Ignore selection-only updates while a controlled rewrite is pending to avoid overwriting the new
     // prompt.
     if (previousSnapshot.value === nextValue && nextValue !== latestValueRef.current) {
+      if (
+        wordSuggestionRef.current !== null &&
+        WordPredictionPluginKey.getState(updated.state) == null
+      ) {
+        clearWordSuggestion(updated.view, { feedback: true, dispatch: false });
+      }
       return;
     }
     // Tiptap fires both onUpdate and onSelectionUpdate for one edit; collapse after deduping.
@@ -1572,6 +1742,7 @@ function ComposerPromptEditorTiptapInner(
       [updated.state.selection.$from.nodeBefore, updated.state.selection.$from.nodeAfter].some(
         (node) => node?.isInline && node.isAtom && !node.isText && node.type.name !== "hardBreak",
       );
+    clearWordSuggestion(updated.view, { feedback: true, dispatch: false });
     readCallbacks().onChange(
       nextValue,
       nextCursor,
@@ -1581,6 +1752,15 @@ function ComposerPromptEditorTiptapInner(
       previousSnapshot.value !== nextValue,
       isHistoryTransaction(transaction),
     );
+    if (
+      previousSnapshot.value !== nextValue &&
+      readCallbacks().wordPrediction !== undefined &&
+      !literalText &&
+      updated.state.selection.empty &&
+      !updated.view.composing
+    ) {
+      requestWordPrediction(updated.view, nextValue, nextExpandedCursor);
+    }
   };
 
   const editorAttributes = {
@@ -1775,6 +1955,24 @@ function ComposerPromptEditorTiptapInner(
       editorProps: {
         attributes: editorAttributes,
         handleDOMEvents: {
+          compositionstart: (view) => {
+            clearWordSuggestion(view, { feedback: true });
+            return false;
+          },
+          compositionend: (view) => {
+            queueMicrotask(() => {
+              if (view.isDestroyed || view.composing || !view.editable) return;
+              if (!view.state.selection.empty) return;
+              const map = serializeEditorDoc(view.state.doc);
+              const cursor = flatToMarkdown(map, pmToFlat(map, view.state.selection.from));
+              requestWordPrediction(view, map.value, cursor);
+            });
+            return false;
+          },
+          blur: (view) => {
+            clearWordSuggestion(view, { dispatch: true });
+            return false;
+          },
           // Chromium shares one document undo stack across inputs, so undoing past another field's
           // edits can fire historyUndo/historyRedo on an unfocused composer.
           beforeinput: (view, event) => {
@@ -1800,6 +1998,15 @@ function ComposerPromptEditorTiptapInner(
               if (view.composing) {
                 event.stopPropagation();
                 return true;
+              }
+              if (wordSuggestionRef.current !== null) {
+                const visible = WordPredictionPluginKey.getState(view.state) != null;
+                clearWordSuggestion(view, { feedback: true });
+                if (visible) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  return true;
+                }
               }
               if (view.someProp("handleKeyDown", (handler) => handler(view, event))) {
                 event.preventDefault();
@@ -2077,13 +2284,58 @@ function ComposerPromptEditorTiptapInner(
               view.dispatch(tr.scrollIntoView());
             });
           }
-          if (!handler) return false;
-          const handled = handler(event.key, event);
+          const handled = handler?.(event.key, event) ?? false;
           if (handled) {
             event.preventDefault();
             event.stopPropagation();
+            return true;
           }
-          return handled;
+          if (
+            event.key === "Tab" &&
+            !event.shiftKey &&
+            !event.altKey &&
+            !event.metaKey &&
+            !event.ctrlKey &&
+            !event.isComposing &&
+            event.keyCode !== 229 &&
+            wordSuggestionRef.current !== null
+          ) {
+            const active = wordSuggestionRef.current;
+            const pluginState = WordPredictionPluginKey.getState(view.state);
+            if (!pluginState) {
+              clearWordSuggestion(view, { feedback: true, dispatch: false });
+              return false;
+            }
+            const { from, to } = view.state.selection;
+            const map = serializeEditorDoc(view.state.doc);
+            if (
+              from === to &&
+              from === active.pos &&
+              pluginState.pos === active.pos &&
+              pluginState.suggestion === active.suggestion &&
+              map.value === active.text &&
+              readCallbacks().wordPrediction?.key === active.key
+            ) {
+              event.preventDefault();
+              event.stopPropagation();
+              cancelWordPredictionTimer();
+              wordSuggestionRef.current = null;
+              wordRequestRef.current++;
+              view.dispatch(
+                view.state.tr
+                  .setMeta(WordPredictionPluginKey, null)
+                  .insertText(active.suggestion, from, to),
+              );
+              active.feedback({
+                text: active.text,
+                cursor: active.cursor,
+                suggestion: active.suggestion,
+                accepted: true,
+              });
+              return true;
+            }
+          }
+          return false;
         },
         handleTextInput: (view, inputFrom, inputTo, text) => {
           if (!richText || view.composing || text.length !== 1) return false;
@@ -2221,6 +2473,30 @@ function ComposerPromptEditorTiptapInner(
   useEffect(() => {
     if (editor) return installSteadyIdleCaret(editor);
   }, [editor]);
+
+  const clearWordSuggestionOnTargetChange = useEffectEvent((view: EditorView) => {
+    clearWordSuggestion(view, { feedback: true, dispatch: true });
+  });
+  const wordPredictionKeyRef = useRef<string | undefined>(wordPrediction?.key);
+
+  // A target change (another thread or OMP instance, or completion off) drops the ghost suffix,
+  // ignores late replies from the old target, and declines it through its originating feedback.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels pending prediction timer and clears the plugin decoration on target change or unmount
+  useEffect(() => {
+    const nextKey = wordPrediction?.key;
+    if (wordPredictionKeyRef.current !== nextKey) {
+      wordPredictionKeyRef.current = nextKey;
+      if (editor !== null && !editor.isDestroyed) {
+        clearWordSuggestionOnTargetChange(editor.view);
+      }
+    }
+    return () => {
+      if (wordDebounceTimerRef.current !== null) {
+        clearTimeout(wordDebounceTimerRef.current);
+        wordDebounceTimerRef.current = null;
+      }
+    };
+  }, [editor, wordPrediction?.key]);
 
   const resumeEditingFocusRef = useRef(false);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- preserves native selection focus across temporarily making the editor read-only for dictation

@@ -19,6 +19,11 @@ const VENDOR_CLI_INSTALL_COMMANDS = {
     posix: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
     windows: "irm https://antigravity.google/cli/install.ps1 | iex",
   },
+  ohMyPi: {
+    binary: "omp",
+    posix: "curl -fsSL https://omp.sh/install | sh",
+    windows: "irm https://omp.sh/install.ps1 | iex",
+  },
 } as const;
 
 export type VendorCliInstallDriver = keyof typeof VENDOR_CLI_INSTALL_COMMANDS;
@@ -58,7 +63,11 @@ function vendorCliInstallDirectory(
       ? Object.entries(input.env).findLast(([key]) => key.toUpperCase() === name)?.[1]
       : input.env[name]
     )?.trim() || undefined;
-  if (!windows) return `${read("HOME") ?? input.home}/.local/bin`;
+  if (!windows) {
+    const home = read("HOME") ?? input.home;
+    if (driver === "ohMyPi") return read("PI_INSTALL_DIR") ?? `${home}/.local/bin`;
+    return `${home}/.local/bin`;
+  }
   const profile = read("USERPROFILE") ?? input.home;
   const localAppData = read("LOCALAPPDATA") ?? `${profile}\\AppData\\Local`;
   switch (driver) {
@@ -68,7 +77,22 @@ function vendorCliInstallDirectory(
       return `${localAppData}\\Programs\\OpenAI\\Codex\\bin`;
     case "antigravity":
       return `${localAppData}\\agy\\bin`;
+    case "ohMyPi":
+      return `${localAppData}\\omp`;
   }
+}
+
+export function vendorCliInstallExecutablePath(
+  driver: VendorCliInstallDriver,
+  input: {
+    readonly platform: NodeJS.Platform;
+    readonly home: string;
+    readonly env: NodeJS.ProcessEnv;
+  },
+): string {
+  const directory = vendorCliInstallDirectory(driver, input).replace(/[\\/]+$/u, "");
+  const binary = vendorCliBinary(driver);
+  return input.platform === "win32" ? `${directory}\\${binary}.exe` : `${directory}/${binary}`;
 }
 
 export function vendorCliInstallDirectories(input: {

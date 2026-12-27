@@ -704,6 +704,16 @@ describe("compactItemBodies wire projection", () => {
     expect(compacted.result?.length).toBeLessThanOrEqual(320);
     expect(compacted.result?.endsWith("…")).toBe(true);
 
+    const named = projectTurnItemForWire(
+      makeSubagentItem({ agentRole: "scout", progress: "grep" }),
+      { compactItemBodies: true },
+    );
+    expect(named).toMatchObject({ agentRole: "scout", promptOmitted: true, progress: "grep" });
+    if (named.type === "subagent") {
+      expect(named.prompt).toMatch(/^Inspect the cache layer/);
+      expect(named.prompt.length).toBeLessThanOrEqual(280);
+    }
+
     // Empty result + empty progress keeps a <=280-char prompt preview so cards retain fallback text.
     const emptyResult = makeSubagentItem({ result: null, progress: undefined });
     const compactedFallback = projectTurnItemForWire(emptyResult, { compactItemBodies: true });

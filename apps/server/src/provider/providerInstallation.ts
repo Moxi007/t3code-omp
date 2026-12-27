@@ -6,8 +6,13 @@ import {
   ProviderSetupError,
 } from "@t3tools/contracts/providerSetup";
 import { AntigravitySettings, ClaudeSettings, CodexSettings } from "@t3tools/contracts/settings";
+import { OmpSettings } from "@t3tools/provider-omp/settings";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
-import type { VendorCliInstallDriver } from "@t3tools/shared/vendorCliInstall";
+import {
+  type VendorCliInstallDriver,
+  vendorCliInstallExecutablePath,
+} from "@t3tools/shared/vendorCliInstall";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -32,10 +37,12 @@ import {
 const ANTIGRAVITY = ProviderDriverKind.make("antigravity");
 const CODEX = ProviderDriverKind.make("codex");
 const CLAUDE = ProviderDriverKind.make("claudeAgent");
+const OMP = ProviderDriverKind.make("ohMyPi");
 const hasBinaryPath = Schema.is(Schema.Struct({ binaryPath: Schema.String }));
 const decodeCodexSettings = Schema.decodeUnknownEffect(CodexSettings);
 const decodeAntigravitySettings = Schema.decodeUnknownEffect(AntigravitySettings);
 const decodeClaudeSettings = Schema.decodeUnknownEffect(ClaudeSettings);
+const decodeOmpSettings = Schema.decodeUnknownEffect(OmpSettings);
 const isTerminal = (state: ProviderInstallState) =>
   state.phase === "succeeded" || state.phase === "failed" || state.phase === "cancelled";
 
@@ -120,8 +127,12 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       installation.remove(protectedPaths).pipe(Effect.andThen(installation.state)),
   });
 
-  const vendorRoute = (driver: VendorCliInstallDriver, env: NodeJS.ProcessEnv): InstallRoute => ({
-    start: vendorInstallation.start({ driver, env }),
+  const vendorRoute = (
+    driver: VendorCliInstallDriver,
+    env: NodeJS.ProcessEnv,
+    startOptions?: { readonly existingTargetPath?: string | undefined },
+  ): InstallRoute => ({
+    start: vendorInstallation.start({ driver, env, ...startOptions }),
     cancel: (operationId) => vendorInstallation.cancel(driver, operationId),
     changes: vendorInstallation.changes(driver),
     checkForUpdate: Effect.void,
@@ -198,7 +209,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
   ) {
     const instance = yield* instances.getInstance(instanceId);
     const driver = instance?.driverKind;
-    if (driver !== ANTIGRAVITY && driver !== CODEX && driver !== CLAUDE) {
+    if (driver !== ANTIGRAVITY && driver !== CODEX && driver !== CLAUDE && driver !== OMP) {
       return yield* new ProviderSetupError({
         instanceId,
         operation,
@@ -246,6 +257,27 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
         return yield* customExecutable();
       }
       return { driver, route: vendorRoute("claudeAgent", env) };
+    }
+    if (driver === OMP) {
+      const config = yield* decodeOmpSettings(entry?.config ?? {}).pipe(
+        Effect.mapError(invalidConfig),
+      );
+      const binaryPath = config.binaryPath.trim();
+      if (refuseCustomExecutable && binaryPath && binaryPath !== "omp") {
+        return yield* customExecutable();
+      }
+      const platform = yield* HostProcess.Platform;
+      const home = yield* HostProcess.HomeDirectory;
+      return {
+        driver,
+        route: vendorRoute("ohMyPi", env, {
+          existingTargetPath: vendorCliInstallExecutablePath("ohMyPi", {
+            platform,
+            home,
+            env,
+          }),
+        }),
+      };
     }
     const config = yield* decodeAntigravitySettings(entry?.config ?? {}).pipe(
       Effect.mapError(invalidConfig),
@@ -311,6 +343,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
   for (const [vendorDriver, driver] of [
     ["claudeAgent", CLAUDE],
     ["codex", CODEX],
+    ["ohMyPi", OMP],
   ] as const) {
     yield* vendorInstallation.changes(vendorDriver).pipe(
       succeededOnce,

@@ -251,7 +251,7 @@ function reconcileQuota(
     if (model !== undefined && !window && !workspace) continue;
     if (confirmed) confirmedAt = Date.parse(usageLimits.checkedAt);
     const reset = Date.parse(window?.resetsAt ?? "");
-    if (!window || window.usedPercent < 100 || reset <= now) {
+    if (!window || window.overageAllowed || window.usedPercent < 100 || reset <= now) {
       if (confirmed) next = undefined;
       continue;
     }
@@ -283,17 +283,34 @@ interface Account {
   >;
 }
 
-// OpenCode routes provider/model names to separate upstream credentials.
-// Its Console usage snapshot cannot lift another provider's deadline.
+// One CLI login can route models to independent upstream credentials. Only
+// the first slash separates the upstream from its (possibly nested) model.
 function launchKey(binding: string, model: string | undefined) {
-  if (!binding.startsWith("opencode:") || !model?.includes("/")) return binding;
+  if (
+    (!binding.startsWith("opencode:") && !binding.startsWith("ohMyPi:")) ||
+    !model?.includes("/")
+  ) {
+    return binding;
+  }
   const upstream = model.slice(0, model.indexOf("/"));
-  return upstream === "opencode" ? binding : `${binding}\0${upstream}`;
+  if (!upstream || (binding.startsWith("opencode:") && upstream === "opencode")) return binding;
+  return `${binding}\0${upstream}`;
 }
 
-function openCodePools(instanceId: ProviderInstanceId, window: ServerProviderUsageWindow) {
-  const models = window.modelIds ?? window.providerIds?.map((id) => `${id}/`) ?? ["opencode-go/"];
-  return new Set(models.map((model) => launchKey(`opencode:\0${instanceId}`, model)));
+function providerPools(
+  driver: ServerProvider["driver"],
+  instanceId: ProviderInstanceId,
+  window: ServerProviderUsageWindow,
+) {
+  const models =
+    window.modelIds ??
+    window.providerIds?.map((id) => `${id}/`) ??
+    (driver === "opencode" ? ["opencode-go/"] : []);
+  return new Set(models.map((model) => launchKey(`${driver}:\0${instanceId}`, model)));
+}
+
+function hasModelScopedUsage(driver: ServerProvider["driver"]) {
+  return driver === "opencode" || driver === "ohMyPi";
 }
 
 function recentLaunches(account: Account) {
@@ -404,7 +421,9 @@ const make = Effect.gen(function* () {
     const instance = yield* instances.getInstance(id);
     const binding = instance?.auth?.credentialBinding;
     const individual = `instance:\0${id}`;
-    if (instance?.driverKind === "opencode") return { key: `opencode:\0${id}`, provider: cached };
+    if (instance && hasModelScopedUsage(instance.driverKind)) {
+      return { key: `${instance.driverKind}:\0${id}`, provider: cached };
+    }
     if (!instance || !binding) return { key: individual, provider: cached };
     const shared = `binding:\0${instance.driverKind}\0${binding.owner}\0${instance.usageLimitKey ?? binding.key}`;
     if (binding.owner === "t3")
@@ -489,42 +508,41 @@ const make = Effect.gen(function* () {
     for (const report of sources.values().flatMap(({ provider }) => usageReports(provider))) {
       const { key } = sources.get(report.instanceId)!;
       const { usageLimits } = report;
-      if (report.driver === "opencode" && usageLimits) {
-        // A Console budget can cover several upstreams, or selected models on each.
+      if (hasModelScopedUsage(report.driver) && usageLimits) {
         const pools = new Map<string, ServerProviderUsageWindow[]>();
-        const go = launchKey(key, "opencode-go/");
-        pools.set(go, []);
         const held = new Map<string, QuotaHold>();
-        // A workspace switch can remove coverage for an entire upstream.
+        const go = report.driver === "opencode" ? launchKey(key, "opencode-go/") : undefined;
+        if (go) pools.set(go, []);
         for (const [pool, account] of accounts) {
           if (!account.modelResets.size || (pool !== key && !pool.startsWith(`${key}\0`))) continue;
           for (const [id, hold] of account.modelResets) held.set(id, hold);
-          // A failed provider listing leaves all-spend budgets without aliases.
           pools.set(
             pool,
             usageLimits.windows.filter(
-              (w) => w.providerIds?.length === 0 && account.modelResets.has(w.id),
+              (window) => window.providerIds?.length === 0 && account.modelResets.has(window.id),
             ),
           );
         }
         for (const window of usageLimits.windows) {
           const previous = held.get(window.id);
-          for (const pool of openCodePools(report.instanceId, window)) {
-            // A budget can move to an entirely new set of aliases in one refresh.
+          for (const pool of providerPools(report.driver, report.instanceId, window)) {
             if (
               previous &&
               window.usedPercent >= 100 &&
               !accounts.get(pool)?.modelResets.has(window.id)
-            )
+            ) {
               accountFor(pool).modelResets.set(window.id, previous);
+            }
             const windows = pools.get(pool) ?? [];
             windows.push(window);
             pools.set(pool, windows);
           }
         }
         for (const [pool, windows] of pools) {
+          // Console budgets, even those covering opencode/* itself, use the
+          // workspace probe. The legacy Go probe confirms only the Go pool.
           const source =
-            pool === go ? usageLimits : (workspaceUsage.get(usageLimits) ?? usageLimits);
+            go && pool !== go ? (workspaceUsage.get(usageLimits) ?? usageLimits) : usageLimits;
           latest.set(pool, [{ ...report, usageLimits: { ...source, windows } }]);
         }
       } else {
@@ -575,8 +593,10 @@ const make = Effect.gen(function* () {
       const { usageLimits } = provider;
       if (!usageLimits) continue;
       for (const window of usageLimits.windows) {
-        if (window.usedPercent < 100 || modelResets.has(window.id)) continue;
-        const budget = provider.driver === "opencode" && (window.modelIds || window.providerIds);
+        if (window.usedPercent < 100 || window.overageAllowed || modelResets.has(window.id))
+          continue;
+        const budget =
+          hasModelScopedUsage(provider.driver) && (window.modelIds || window.providerIds);
         if (!budget && windowLimitsModel(window, null)) continue;
         // Claude can publish a rejected window before the terminal identifies
         // the model. Match both the family and reset before using older evidence.
@@ -600,7 +620,7 @@ const make = Effect.gen(function* () {
         );
         if (!next?.reset) continue;
         if (budget) {
-          for (const pool of openCodePools(provider.instanceId, window))
+          for (const pool of providerPools(provider.driver, provider.instanceId, window))
             accountFor(pool).modelResets.set(window.id, next);
         } else modelResets.set(window.id, next);
       }
@@ -749,7 +769,7 @@ const make = Effect.gen(function* () {
       for (const { instanceId, driverKind, snapshot } of yield* instances.listInstances) {
         const { key } = yield* accountKey(instanceId);
         const account = accounts.get(key);
-        if (driverKind !== "opencode") {
+        if (!hasModelScopedUsage(driverKind)) {
           if (quotaDeadline(account?.quota) > now) {
             blocked.push([instanceId, null]);
             continue;
@@ -934,6 +954,26 @@ const make = Effect.gen(function* () {
       }
       if (current) reconcileModels(account, current, now, at);
       if (!checkQuota) return yield* signal;
+      // A named model can exhaust its own allowance while other models on the
+      // same upstream still run. Only narrow a live rejection on exact reset evidence.
+      if (!restoring && source.provider?.driver === "ohMyPi" && context?.model && reset > now) {
+        const model = context.model;
+        const windows = current
+          ?.flatMap((report) => report.usageLimits?.windows ?? [])
+          .filter(
+            (window) =>
+              !window.overageAllowed &&
+              window.usedPercent >= 100 &&
+              Date.parse(window.resetsAt ?? "") === reset &&
+              (window.modelIds === undefined || window.modelIds.includes(model)),
+          );
+        if (windows?.length && windows.every((window) => window.modelIds !== undefined)) {
+          for (const window of windows) {
+            account.modelResets.set(window.id, { model: window, auth, at, reset });
+          }
+          return yield* signal;
+        }
+      }
       const quota = current ? reconcileQuota(hold, current, now) : hold;
       if (quota) {
         const previous = account.quota;

@@ -2,6 +2,7 @@ import type { BackgroundScope } from "@t3tools/contracts/background";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ServerSettings, ServerSettingsError } from "@t3tools/contracts/settings";
+import type { McpAppReference } from "@t3tools/shared/mcpApp";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";
@@ -49,6 +50,17 @@ export class ProviderHost extends Context.Service<
     readonly isBaseDirShared?: Effect.Effect<boolean>;
     /** Absolute attachment path, or null if the ID does not resolve inside attachmentsDir. */
     readonly resolveAttachmentPath: (attachment: ChatAttachment) => string | null;
+    /**
+     * Stores an MCP app's `ui://` document as a thread attachment owned by T3 and returns its
+     * reference, or undefined when the document is missing, invalid, or too large.
+     */
+    readonly snapshotMcpApp?: (input: {
+      readonly threadId: ThreadId;
+      readonly server: string;
+      readonly tool: string;
+      readonly resourceUri: string;
+      readonly contents: ReadonlyArray<unknown>;
+    }) => Effect.Effect<McpAppReference | undefined>;
     /** Whether the absolute path is a file attached to this thread, or the text taken from one. */
     readonly canReadThreadAttachment?: (
       threadId: ThreadId,

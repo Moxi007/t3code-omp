@@ -19,6 +19,9 @@ import {
   latestProviderTurnForAttempt,
   repositoryRewindCheckpoint,
   OrchestrationV2CheckpointScopeJson,
+  OrchestrationV2OmpComposerRequest,
+  OrchestrationV2OmpComposerResult,
+  OrchestrationV2OmpLoop,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderThreadJson,
@@ -51,6 +54,49 @@ const decodeOrchestrationV2ProviderCapabilities = Schema.decodeUnknownSync(
 );
 
 describe("orchestration V2 contracts", () => {
+  it("round-trips OMP composer requests and the loop state OMP reports", () => {
+    const decodeRequest = Schema.decodeUnknownSync(OrchestrationV2OmpComposerRequest);
+    const decodeResult = Schema.decodeUnknownSync(OrchestrationV2OmpComposerResult);
+    const decodeLoop = Schema.decodeUnknownSync(OrchestrationV2OmpLoop);
+    const target = { threadId: "thread-1", instanceId: "ohMyPi" };
+
+    expect(
+      decodeRequest({
+        ...target,
+        type: "predict_word_feedback",
+        text: "𠮷 hello",
+        cursor: 8,
+        suggestion: "lo",
+        accepted: true,
+      }),
+    ).toMatchObject({ type: "predict_word_feedback", cursor: 8, accepted: true });
+    expect(decodeResult({ suffix: null })).toEqual({ suffix: null });
+    expect(decodeResult({ loop: null })).toEqual({ loop: null });
+    expect(
+      decodeResult({
+        loop: {
+          state: "running",
+          limit: { kind: "iterations", initial: 8, remaining: 5 },
+          condition: { until: true, command: "bun test" },
+        },
+      }),
+    ).toEqual({
+      loop: {
+        state: "running",
+        limit: { kind: "iterations", initial: 8, remaining: 5 },
+        condition: { command: "bun test", until: true },
+      },
+    });
+    expect(
+      decodeLoop({
+        state: "paused",
+        limit: { kind: "duration", durationMs: 120_000, deadlineMs: 1_800_000_000_000 },
+      }),
+    ).toMatchObject({ state: "paused", limit: { kind: "duration" } });
+    // The old scalar loop limit/condition shape is not the upstream OMP state.
+    expect(() => decodeLoop({ state: "running", limit: 5, condition: "bun test" })).toThrow();
+  });
+
   it("preserves trailing spaces in picked repository paths", () => {
     const codec = Schema.toCodecJson(OrchestrationV2ThreadLaunchWorkspaceStrategy);
     const decode = Schema.decodeUnknownSync(codec);

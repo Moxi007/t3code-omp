@@ -228,12 +228,17 @@ export const AcpRegistryConfigurableProvider = Schema.Struct({
       baseUrl: AcpRegistryUrl,
     }),
   ),
+  // Native providers report whether configuration exists without exposing secrets.
+  disabled: Schema.optionalKey(Schema.Boolean),
+  hasApiKey: Schema.optionalKey(Schema.Boolean),
+  hasHeaders: Schema.optionalKey(Schema.Boolean),
 });
 export type AcpRegistryConfigurableProvider = typeof AcpRegistryConfigurableProvider.Type;
 
 export const AcpRegistryListProvidersInput = Schema.Struct({
   instanceId: ProviderInstanceId,
-  projectId: ProjectId,
+  // Machine-global provider configuration (Oh My Pi models.yml) needs no project.
+  projectId: Schema.optionalKey(ProjectId),
 });
 export type AcpRegistryListProvidersInput = typeof AcpRegistryListProvidersInput.Type;
 
@@ -244,17 +249,19 @@ export type AcpRegistryListProvidersResult = typeof AcpRegistryListProvidersResu
 
 export const AcpRegistrySetProviderInput = Schema.Struct({
   instanceId: ProviderInstanceId,
-  projectId: ProjectId,
+  projectId: Schema.optionalKey(ProjectId),
   providerId: AcpRegistryProviderId,
   apiType: AcpRegistryProviderProtocol,
   baseUrl: AcpRegistryUrl,
-  // Write-only secrets. Provider list responses intentionally cannot carry headers.
+  // Write-only secrets. Provider list responses intentionally cannot carry headers or keys.
   headers: Schema.optionalKey(
     Schema.Record(
       TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
       Schema.String.check(Schema.isMaxLength(8_192)),
     ),
   ),
+  /** Write-only. Empty clears a saved key; omitted keeps it unless the base URL changes. */
+  apiKey: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(8_192))),
 });
 export type AcpRegistrySetProviderInput = typeof AcpRegistrySetProviderInput.Type;
 
@@ -263,7 +270,7 @@ export type AcpRegistrySetProviderResult = typeof AcpRegistrySetProviderResult.T
 
 export const AcpRegistryDisableProviderInput = Schema.Struct({
   instanceId: ProviderInstanceId,
-  projectId: ProjectId,
+  projectId: Schema.optionalKey(ProjectId),
   providerId: AcpRegistryProviderId,
 });
 export type AcpRegistryDisableProviderInput = typeof AcpRegistryDisableProviderInput.Type;

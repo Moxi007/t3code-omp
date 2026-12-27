@@ -119,7 +119,13 @@ export function parseOmpUsageLimitsJson(
       if (winId === "retry-after" && usedPercent === undefined) continue;
       if (usedPercent === undefined) continue;
       const suffix = shortAccountSuffix(rawReport, rawLimit);
-      const id = `${provider}${suffix}:${limitId}`;
+      const modelId = stringField(field(rawLimit, "scope"), "modelId")?.trim();
+      const slug = modelId
+        ? modelId.startsWith(`${provider}/`)
+          ? modelId
+          : `${provider}/${modelId}`
+        : undefined;
+      const id = `${provider}${suffix}:${limitId}${slug ? `:${slug}` : ""}`;
       if (seen.has(id)) continue;
       seen.add(id);
       const durationMsRaw = field(win, "durationMs");
@@ -137,13 +143,12 @@ export function parseOmpUsageLimitsJson(
       const label = rawLabel.toLowerCase().includes(provider.toLowerCase())
         ? rawLabel
         : `${provider} ${rawLabel}`;
-      const modelId = stringField(field(rawLimit, "scope"), "modelId")?.trim();
       windows.push({
         id,
         kind: windowKind(winId, durationMs),
         label,
         providerIds: [provider],
-        ...(modelId ? { modelIds: [`${provider}/${modelId}`] } : {}),
+        ...(slug ? { modelIds: [slug] } : {}),
         usedPercent,
         ...(resetsAt === undefined ? {} : { resetsAt }),
         ...(durationMs === undefined

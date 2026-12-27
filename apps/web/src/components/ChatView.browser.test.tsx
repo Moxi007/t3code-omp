@@ -23,6 +23,8 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import {
   ORCHESTRATION_V2_WS_METHODS,
+  type OrchestrationV2OmpComposerRequest,
+  type OrchestrationV2OmpLoop,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ThreadLaunchInput,
 } from "@t3tools/contracts/orchestrationV2";
@@ -1813,4 +1815,263 @@ it("opening the sidebar sheet with its shortcut closes the composer model picker
     expect(document.querySelector('[data-mobile="true"][data-open]')).not.toBeNull(),
   );
   await expect.element(search).not.toBeInTheDocument();
+});
+
+const OMP_INSTANCE = ProviderInstanceId.make("ohMyPi");
+const OMP_MODEL = { instanceId: OMP_INSTANCE, model: "default" };
+const OMP_SETTINGS = {
+  promptSuggestionsEnabled: true,
+  providerInstances: { ohMyPi: { driver: "ohMyPi", enabled: true } },
+};
+const OMP_PROVIDER = {
+  instanceId: "ohMyPi",
+  driver: "ohMyPi",
+  enabled: true,
+  installed: true,
+  version: "1.0.0",
+  status: "ready",
+  auth: { status: "authenticated" },
+  checkedAt: "2026-03-17T19:12:28.000Z",
+  models: [{ slug: "default", name: "OMP", isCustom: false, capabilities: null }],
+};
+
+it("shows the OMP loop panel only while a loop is active and stops it cleanly", async () => {
+  const thread = threadWithHistory("omp-loop", 1, OMP_MODEL);
+  using _environment = installFakeEnvironment([thread], {
+    providers: [OMP_PROVIDER],
+    settings: OMP_SETTINGS,
+    acceptCommands: true,
+  });
+  const calls: OrchestrationV2OmpComposerRequest[] = [];
+  let loop: OrchestrationV2OmpLoop | null = null;
+  let statusCalls = 0;
+  using _rpc = answerRpc(
+    ORCHESTRATION_V2_WS_METHODS.ompComposer,
+    (input: OrchestrationV2OmpComposerRequest) => {
+      calls.push(input);
+      if (input.type === "loop_status") {
+        statusCalls += 1;
+        if (statusCalls > 1) {
+          loop = {
+            state: "running",
+            limit: { kind: "iterations", initial: 3, remaining: 2 },
+            condition: { command: "bun test", until: true },
+          };
+        }
+        return Effect.succeed({ loop });
+      }
+      if (input.type === "loop_stop") {
+        loop = null;
+        return Effect.succeed({ loop: null });
+      }
+      return Effect.succeed({ suffix: null });
+    },
+  );
+  await using _app = await openApp(`/${ENVIRONMENT_ID}/${thread.id}`);
+
+  const panel = page.getByRole("region", { name: "OMP loop" });
+  const editor = page.getByTestId("composer-editor");
+  await expect.element(editor).toBeVisible();
+  await vi.waitFor(() => expect(statusCalls).toBe(1));
+  await expect.element(panel).not.toBeInTheDocument();
+
+  await userEvent.click(editor);
+  await insertText("/loop 3 --until 'bun test' fix the tests");
+  await userEvent.keyboard("{Enter}");
+
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        threadId: thread.id,
+        text: "/loop 3 --until 'bun test' fix the tests",
+      }),
+    ),
+  );
+  await expect.element(panel).toBeVisible();
+  const status = panel.getByRole("status");
+  await expect
+    .element(status)
+    .toHaveTextContent("Running · 2 of 3 iterations left · --until bun test");
+
+  await userEvent.click(panel.getByRole("button", { name: "Stop loop" }));
+  await vi.waitFor(() =>
+    expect(calls).toContainEqual(
+      expect.objectContaining({ type: "loop_stop", threadId: thread.id, instanceId: OMP_INSTANCE }),
+    ),
+  );
+  await expect.element(panel).not.toBeInTheDocument();
+});
+
+it("shows OMP word prediction as ghost text and accepts it with Tab", async () => {
+  const thread = threadWithHistory("omp-predict", 1, OMP_MODEL);
+  using _environment = installFakeEnvironment([thread], {
+    providers: [OMP_PROVIDER],
+    settings: OMP_SETTINGS,
+  });
+  const calls: OrchestrationV2OmpComposerRequest[] = [];
+  using _rpc = answerRpc(
+    ORCHESTRATION_V2_WS_METHODS.ompComposer,
+    (input: OrchestrationV2OmpComposerRequest) => {
+      calls.push(input);
+      if (input.type === "predict_word") {
+        return Effect.succeed({ suffix: input.text === "hel" ? "lo" : null });
+      }
+      return Effect.succeed({ loop: null });
+    },
+  );
+  await using _app = await openApp(`/${ENVIRONMENT_ID}/${thread.id}`);
+
+  const editor = page.getByTestId("composer-editor");
+  await expect.element(editor).toBeVisible();
+  await userEvent.click(editor);
+  await insertText("hel");
+  const ghost = page.getByTestId("composer-word-prediction");
+  await expect.element(ghost).toHaveTextContent("lo");
+  await vi.waitFor(() =>
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        type: "predict_word",
+        threadId: thread.id,
+        instanceId: OMP_INSTANCE,
+        text: "hel",
+        cursor: 3,
+      }),
+    ),
+  );
+
+  await userEvent.keyboard("{Tab}");
+  await expect.element(editor).toHaveTextContent("hello");
+  await expect.element(ghost).not.toBeInTheDocument();
+  await vi.waitFor(() =>
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        type: "predict_word_feedback",
+        text: "hel",
+        cursor: 3,
+        suggestion: "lo",
+        accepted: true,
+      }),
+    ),
+  );
+});
+
+it("refreshes loop status after a hand-typed /loop message", async () => {
+  const thread = threadWithHistory("omp-loop-typed", 1, OMP_MODEL);
+  using _environment = installFakeEnvironment([thread], {
+    providers: [OMP_PROVIDER],
+    settings: OMP_SETTINGS,
+    acceptCommands: true,
+  });
+  const calls: OrchestrationV2OmpComposerRequest[] = [];
+  using _rpc = answerRpc(
+    ORCHESTRATION_V2_WS_METHODS.ompComposer,
+    (input: OrchestrationV2OmpComposerRequest) => {
+      calls.push(input);
+      if (input.type !== "loop_status") return Effect.succeed({ loop: null });
+      const sentLoop = dispatchedCommands().some(
+        (command) =>
+          command.type === "message.dispatch" &&
+          command.threadId === thread.id &&
+          command.text.trimStart().startsWith("/loop"),
+      );
+      return Effect.succeed({
+        loop: sentLoop
+          ? {
+              state: "waiting" as const,
+              limit: {
+                kind: "duration" as const,
+                durationMs: 600_000,
+                deadlineMs: 4_102_444_200_000,
+              },
+            }
+          : null,
+      });
+    },
+  );
+  await using _app = await openApp(`/${ENVIRONMENT_ID}/${thread.id}`);
+
+  const panel = page.getByRole("region", { name: "OMP loop" });
+  const editor = page.getByTestId("composer-editor");
+  await expect.element(editor).toBeVisible();
+  await vi.waitFor(() =>
+    expect(calls.filter((input) => input.type === "loop_status").length).toBe(1),
+  );
+  await expect.element(panel).not.toBeInTheDocument();
+
+  await userEvent.click(editor);
+  await insertText("/loop 10m fix the tests");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        threadId: thread.id,
+        text: "/loop 10m fix the tests",
+      }),
+    ),
+  );
+  await expect.element(panel).toBeVisible();
+  const status = panel.getByRole("status");
+  await vi.waitFor(() =>
+    expect(status.element().textContent).toMatch(/Waiting for prompt · .* left/),
+  );
+  expect(calls.filter((input) => input.type === "loop_status").length).toBeGreaterThan(1);
+});
+
+it("does not request OMP word prediction when the global prediction switch is off", async () => {
+  const thread = threadWithHistory("omp-predict-off", 1, OMP_MODEL);
+  using _environment = installFakeEnvironment([thread], {
+    providers: [OMP_PROVIDER],
+    settings: { ...OMP_SETTINGS, promptSuggestionsEnabled: false },
+  });
+  const calls: OrchestrationV2OmpComposerRequest[] = [];
+  using _rpc = answerRpc(
+    ORCHESTRATION_V2_WS_METHODS.ompComposer,
+    (input: OrchestrationV2OmpComposerRequest) => {
+      calls.push(input);
+      return Effect.succeed({ suffix: "lo" });
+    },
+  );
+  await using _app = await openApp(`/${ENVIRONMENT_ID}/${thread.id}`);
+
+  const editor = page.getByTestId("composer-editor");
+  await expect.element(editor).toBeVisible();
+  await userEvent.click(editor);
+  await insertText("hel");
+  await expect.element(page.getByTestId("composer-word-prediction")).not.toBeInTheDocument();
+  expect(calls.filter((input) => input.type === "predict_word")).toEqual([]);
+});
+
+it("does not query OMP loop status or word prediction on a draft window", async () => {
+  using _environment = installFakeEnvironment([], {
+    providers: [OMP_PROVIDER],
+    settings: OMP_SETTINGS,
+  });
+  const calls: OrchestrationV2OmpComposerRequest[] = [];
+  using _rpc = answerRpc(
+    ORCHESTRATION_V2_WS_METHODS.ompComposer,
+    (input: OrchestrationV2OmpComposerRequest) => {
+      calls.push(input);
+      return Effect.fail({ _tag: "OrchestrationV2OmpComposerError" });
+    },
+  );
+  const draftId = DraftId.make("draft-omp-empty");
+  const threadId = ThreadId.make("thread-omp-empty");
+  const projectRef = scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID);
+  useComposerDraftStore.getState().setProjectDraftThreadId(projectRef, draftId, { threadId });
+  useComposerDraftStore.getState().setModelSelection(draftId, OMP_MODEL);
+
+  await using _app = await openApp(`/draft/${draftId}`);
+  const editor = page.getByTestId("composer-editor");
+  await expect.element(editor).toBeVisible();
+  await expect.element(page.getByText("OMP", { exact: true }).first()).toBeVisible();
+  await userEvent.click(editor);
+  await insertText("hel");
+  await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+  await expect.element(editor).toHaveTextContent("hel");
+  await expect.element(page.getByTestId("composer-word-prediction")).not.toBeInTheDocument();
+  await expect.element(page.getByRole("region", { name: "OMP loop" })).not.toBeInTheDocument();
+  await expect.element(page.getByRole("alert")).not.toBeInTheDocument();
+  expect(calls).toEqual([]);
 });

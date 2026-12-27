@@ -7,6 +7,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import { canReadThreadAttachment, resolveAttachmentPath } from "../attachmentStore.ts";
+import { snapshotMcpApp } from "../mcpApps/McpAppSnapshot.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../config.ts";
@@ -69,6 +70,12 @@ export const layer = Layer.effect(
       resolveAttachmentPath: (attachment) =>
         resolveAttachmentPath({ attachmentsDir: config.attachmentsDir, attachment }),
       canReadThreadAttachment: canReadThreadAttachment(fileSystem, config.attachmentsDir),
+      snapshotMcpApp: Effect.fn("ProviderHost.snapshotMcpApp")(function* (input) {
+        return yield* snapshotMcpApp({ attachmentsDir: config.attachmentsDir, ...input }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.orDie,
+        );
+      }),
       // DocumentText owns the path-resolution span.
       resolveExtractedTextPath: Effect.fnUntraced(
         function* (path) {

@@ -4,6 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   resolveSideThreadOpenTarget,
   sideThreadKindOf,
+  sideThreadComposer,
   sideThreadOpenIntentOf,
 } from "./sideThread.ts";
 
@@ -25,6 +26,16 @@ const lineage = (
 });
 
 describe("sideThreadKindOf", () => {
+  it("keeps native children read-only and lets T3 delegates take replies", () => {
+    const child = lineage({ relationshipToParent: "subagent" });
+    expect(sideThreadComposer(sideThreadKindOf({ ...child, creationSource: "provider" })!)).toBe(
+      "read-only",
+    );
+    expect(sideThreadComposer(sideThreadKindOf({ ...child, creationSource: "mcp" })!)).toBe(
+      "composer",
+    );
+  });
+
   it.each([
     ["a side chat", lineage({ relationshipToParent: "fork", sideChat: true }), "side-chat"],
     ["an app subagent", { ...lineage({ relationshipToParent: "subagent" }) }, "subagent"],

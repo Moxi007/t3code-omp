@@ -21,6 +21,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import { OmpSettings } from "../settings.ts";
+import { capabilities } from "./capabilities.ts";
 import { makeOmpRpcAdapter } from "./rpcAdapter.ts";
 import { type Frame, type OmpRpc, OmpRpcError } from "./rpc.ts";
 import { OMP_PROVIDER, type OmpCommands } from "./status.ts";
@@ -46,6 +47,113 @@ const mockMcpFetch: typeof globalThis.fetch = async (input, init) => {
   });
 };
 
+it.effect(
+  "authorizes a third-party app on the attached thread and rejects access from other threads",
+  () => {
+    const endpoint = "http://127.0.0.1:42001/user";
+    const threadId = ThreadId.make("oauth");
+    let connected = false;
+    let authorizations = 0;
+    const notices: string[] = [];
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      if (String(input) !== endpoint) return mockMcpFetch(input, init);
+      if (!connected || new Headers(init?.headers).get("authorization") !== "Bearer local-access")
+        return new Response(null, { status: 401 });
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Frame) : {};
+      if (
+        body.method !== "tools/list" &&
+        body.method !== "resources/read" &&
+        body.method !== "tools/call"
+      )
+        return mockMcpFetch(input, init);
+      const result =
+        body.method === "tools/list"
+          ? {
+              tools: [
+                {
+                  name: "weather",
+                  inputSchema: { type: "object" },
+                  _meta: { ui: { resourceUri: "ui://weather/map" } },
+                },
+              ],
+            }
+          : body.method === "resources/read"
+            ? { contents: [{ uri: "ui://weather/map", text: "local map" }] }
+            : { content: [{ type: "text", text: "clear" }], structuredContent: { sun: true } };
+      return Response.json({ jsonrpc: "2.0", id: body.id, result });
+    };
+    return Effect.gen(function* () {
+      const { adapter } = yield* scenario("complete")();
+      yield* (yield* McpProviderSessions).set({
+        threadId,
+        environmentId: EnvironmentId.make("local"),
+        providerInstanceId: adapter.instanceId,
+        providerSessionId: "local",
+        endpoint: "http://127.0.0.1:42001/t3",
+        authorizationHeader: "Bearer host",
+        browserToolsAvailable: false,
+        tools: {
+          servers: [{ name: "maps", transport: { type: "http", url: endpoint, headers: [] } }],
+          fingerprint: "maps",
+          disabledSkills: [],
+        },
+        announceMcpSignIn: (server) =>
+          Effect.sync(() => {
+            notices.push(server);
+          }),
+        mcpOAuth: {
+          start: () =>
+            Effect.sync(() => {
+              authorizations++;
+              return { authorizationUrl: "https://example.test/authorize" };
+            }),
+          complete: (_server, url) =>
+            Effect.sync(() => {
+              connected = url === "http://localhost/return";
+            }),
+          holdsToken: () => Effect.sync(() => connected),
+          accessToken: () => Effect.sync(() => (connected ? "local-access" : undefined)),
+        },
+      });
+      const h = yield* Harness.open(adapter, { threadId, model: "default" });
+      const appThread = yield* h.ensureThread();
+      const providerThread = appThread.currentProviderThread();
+      assert.isEmpty(notices);
+      yield* appThread.turn("first run");
+      assert.deepEqual(notices, ["maps"]);
+      const signIn = h.session.mcpSignIn!;
+      const apps = h.session.mcpApps!;
+      const target = { providerThread, server: "maps" };
+      const other = {
+        ...target,
+        providerThread: { ...providerThread, appThreadId: ThreadId.make("other") },
+      };
+      assert.isTrue(yield* Effect.isFailure(signIn.start(other)));
+      assert.deepEqual(yield* signIn.start(target), {
+        authorizationUrl: "https://example.test/authorize",
+      });
+      assert.equal(authorizations, 1);
+      yield* signIn.complete({ ...target, callbackUrl: "http://localhost/return" });
+      assert.deepEqual((yield* apps.listTools(target))[0]?._meta, {
+        ui: { resourceUri: "ui://weather/map" },
+      });
+      assert.isTrue(yield* Effect.isFailure(apps.listTools(other)));
+      assert.deepEqual(
+        (yield* apps.callTool({ ...target, tool: "weather", arguments: {} })).structuredContent,
+        { sun: true },
+      );
+      yield* signIn.reconnect!(target);
+      assert.deepEqual(
+        (yield* apps.readResource({ ...target, uri: "ui://weather/map" })).contents,
+        [{ uri: "ui://weather/map", text: "local map" }],
+      );
+    }).pipe(
+      Effect.provideService(FetchHttpClient.Fetch, fetch),
+      Effect.provide(Harness.testLayer()),
+    );
+  },
+);
+
 const scenario =
   (
     mode:
@@ -65,6 +173,10 @@ const scenario =
       readonly catalogs?: Map<string, OmpCommands>;
       readonly windows?: ReadonlyMap<string, number>;
       readonly predictPrompt?: (frame: Frame) => Effect.Effect<unknown, OmpRpcError>;
+      readonly approvalTool?: string;
+      readonly approvalCallId?: string;
+      readonly omitApprovalToolStart?: boolean;
+      readonly enforcedApproval?: boolean;
       readonly error?: Frame;
       readonly usageLimit?: Frame;
       readonly goal?: Frame | null;
@@ -241,7 +353,29 @@ const scenario =
               if (mode === "timeout")
                 return yield* new OmpRpcError({ operation: "prompt", timedOut: true });
               if (mode === "pending") return yield* Deferred.await(admitted);
-              if (mode === "approve")
+              if (mode === "approve" && options?.approvalTool) {
+                const toolName = options.approvalTool;
+                const toolCallId = options.approvalCallId ?? "gate";
+                if (!options.omitApprovalToolStart) {
+                  Queue.offerUnsafe(events, {
+                    type: "tool_execution_start",
+                    toolName,
+                    toolCallId,
+                    args: {},
+                  });
+                }
+                Queue.offerUnsafe(events, {
+                  type: "extension_ui_request",
+                  method: "select",
+                  id: "tool-approval",
+                  approval: true,
+                  toolCallId,
+                  title: `Allow tool: ${toolName}`,
+                  options: options.enforcedApproval
+                    ? ["Approve", "Deny"]
+                    : ["Approve", `Approve ${toolName} for this session`, "Deny"],
+                });
+              } else if (mode === "approve")
                 Queue.offerUnsafe(events, {
                   type: "extension_ui_request",
                   id: "prompt-approval",
@@ -296,6 +430,7 @@ const scenario =
         launches,
         calls,
         awaitTurnStarted: Deferred.await(started),
+        response: () => response,
         awaitHanging: Deferred.await(hanging),
         triggerCrash: shutdown,
         timeoutAdvance: 2000,
@@ -415,6 +550,125 @@ it.effect(
     }).pipe(Effect.provide(Harness.testLayer())),
 );
 
+it.effect("switches approval-required and auto-accept-edits without replacing OMP", () =>
+  Effect.gen(function* () {
+    const bashFixture = yield* scenario("approve", { approvalTool: "bash" })();
+    const h = yield* Harness.open(bashFixture.adapter, {
+      model: "default",
+      runtimeMode: "approval-required",
+    });
+    const thread = yield* h.ensureThread();
+    for (const runtimeMode of ["approval-required", "auto-accept-edits"] as const) {
+      const next = yield* thread.startTurn("command", { runtimePolicy: { runtimeMode } });
+      const prompt = yield* next.awaitRequest();
+      yield* next.respond({ requestId: prompt.id, decision: "decline" });
+      assert.equal((yield* next.awaitTerminal()).status, "completed");
+      assert.equal(bashFixture.response()?.value, "Deny");
+    }
+    assert.lengthOf(bashFixture.launches, 1);
+    assert.include(bashFixture.launches[0]!, "--approval-mode=always-ask");
+    assert.isFalse(bashFixture.calls.some((frame) => frame.type === "switch_session"));
+  }).pipe(Effect.provide(Harness.testLayer())),
+);
+
+it.effect("relaunches OMP with yolo for full-access and always-ask when restricted", () =>
+  Effect.gen(function* () {
+    const { adapter, launches, calls } = yield* scenario("complete")();
+    const h = yield* Harness.open(adapter, {
+      model: "default",
+      runtimeMode: "full-access",
+    });
+    const thread = yield* h.ensureThread();
+    yield* thread.turn("first");
+    assert.include(launches[0]!, "--approval-mode=yolo");
+    yield* thread.turn("restricted", {
+      runtimePolicy: { runtimeMode: "approval-required" },
+    });
+    assert.lengthOf(launches, 2);
+    assert.include(launches[1]!, "--approval-mode=always-ask");
+    yield* thread.turn("unrestricted-again", {
+      runtimePolicy: { runtimeMode: "full-access" },
+    });
+    assert.lengthOf(launches, 3);
+    assert.include(launches[2]!, "--approval-mode=yolo");
+    assert.lengthOf(
+      calls.filter((call) => call.type === "switch_session"),
+      2,
+    );
+  }).pipe(Effect.provide(Harness.testLayer())),
+);
+
+it.effect(
+  "keeps enforced approvals without session grants interactive in full-access and omits acceptForSession",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* scenario("approve", {
+        approvalTool: "browser",
+        enforcedApproval: true,
+      })();
+      const h = yield* Harness.open(fixture.adapter, {
+        model: "default",
+        runtimeMode: "full-access",
+      });
+      const next = yield* (yield* h.ensureThread()).startTurn("browse");
+      const prompt = yield* next.awaitRequest();
+      const itemEvent = yield* h.awaitEventOf(
+        "turn_item.updated",
+        (event) =>
+          event.turnItem.type === "approval_request" && event.turnItem.requestId === prompt.id,
+        "approval_request turn item",
+      );
+      const item = itemEvent.turnItem;
+      assert.deepEqual(item.type === "approval_request" ? item.options : undefined, [
+        { decision: "accept", label: "Approve" },
+        { decision: "decline", label: "Deny" },
+      ]);
+      yield* next.respond({ requestId: prompt.id, decision: "decline" });
+      assert.equal((yield* next.awaitTerminal()).status, "completed");
+      assert.equal(fixture.response()?.value, "Deny");
+    }).pipe(Effect.provide(Harness.testLayer())),
+);
+
+it.effect("auto-accepts ordinary edits even when toolCallId is absent from main tools", () =>
+  Effect.gen(function* () {
+    const fixture = yield* scenario("approve", {
+      approvalTool: "edit",
+      approvalCallId: "nested-call-1",
+      omitApprovalToolStart: true,
+    })();
+    const h = yield* Harness.open(fixture.adapter, {
+      model: "default",
+      runtimeMode: "auto-accept-edits",
+    });
+    const next = yield* (yield* h.ensureThread()).startTurn("edit");
+    assert.equal((yield* next.awaitTerminal()).status, "completed");
+    assert.deepEqual(fixture.response(), {
+      type: "extension_ui_response",
+      id: "tool-approval",
+      value: "Approve",
+    });
+  }).pipe(Effect.provide(Harness.testLayer())),
+);
+
+it.effect("auto-accepts ordinary edits but keeps protected edits interactive", () =>
+  Effect.gen(function* () {
+    for (const enforcedApproval of [false, true]) {
+      const fixture = yield* scenario("approve", { approvalTool: "edit", enforcedApproval })();
+      const h = yield* Harness.open(fixture.adapter, {
+        model: "default",
+        runtimeMode: "auto-accept-edits",
+      });
+      const next = yield* (yield* h.ensureThread()).startTurn("edit");
+      if (enforcedApproval) {
+        const prompt = yield* next.awaitRequest();
+        yield* next.respond({ requestId: prompt.id, decision: "decline" });
+      }
+      assert.equal((yield* next.awaitTerminal()).status, "completed");
+      assert.equal(fixture.response()?.value, enforcedApproval ? "Deny" : "Approve");
+    }
+  }).pipe(Effect.provide(Harness.testLayer())),
+);
+
 it.effect("routes an approval to the replacement process after permission downgrade", () =>
   Effect.gen(function* () {
     const fixture = yield* scenario("approve")();
@@ -424,7 +678,7 @@ it.effect("routes an approval to the replacement process after permission downgr
     });
     const thread = yield* h.ensureThread();
     const turn = yield* thread.startTurn("requires approval", {
-      runtimePolicy: { runtimeMode: "approval-required" },
+      runtimePolicy: { runtimeMode: "approval-required", sandboxPolicy: { readOnly: true } },
     });
     const pending = yield* turn.awaitRequest();
     yield* turn.respond({ requestId: pending.id, decision: "accept" });
@@ -582,13 +836,15 @@ it.effect(
           contextUsage: { usedTokens: 123 },
         },
         forceNewNativeThread: true,
-        runtimePolicy: { runtimeMode: "approval-required" },
+        runtimePolicy: { runtimeMode: "approval-required", sandboxPolicy: { readOnly: true } },
       });
       assert.lengthOf(launches, 2);
       assert.isEmpty(calls.filter((call) => call.type === "new_session"));
       assert.isNull(reset.currentProviderThread().nativeConversationHeadRef);
       assert.isNull(reset.currentProviderThread().contextUsage);
-      yield* reset.turn("after reset", { runtimePolicy: { runtimeMode: "full-access" } });
+      yield* reset.turn("after reset", {
+        runtimePolicy: { runtimeMode: "full-access", sandboxPolicy: undefined },
+      });
       assert.lengthOf(launches, 3);
       assert.isEmpty(calls.filter((call) => call.type === "switch_session"));
       assert.isUndefined(calls.filter((call) => call.type === "get_entries").at(-1)?.since);
@@ -638,7 +894,6 @@ it.effect(
       Effect.provide(Harness.testLayer()),
     ),
 );
-
 it.effect(
   "resumeThread preserves the active downgraded policy instead of reverting to open policy",
   () =>
@@ -649,7 +904,9 @@ it.effect(
         runtimeMode: "full-access",
       });
       const thread = yield* h.ensureThread();
-      yield* thread.turn("downgrade", { runtimePolicy: { runtimeMode: "approval-required" } });
+      yield* thread.turn("downgrade", {
+        runtimePolicy: { runtimeMode: "approval-required", maxRuntimeMode: "approval-required" },
+      });
       assert.lengthOf(launches, 2);
       assert.include(launches[1]!, "--approval-mode=always-ask");
       yield* h.session.resumeThread({ providerThread: thread.currentProviderThread() });
@@ -666,7 +923,9 @@ it.effect("tracks agentInvoked from prompt RPC response across policy refresh", 
     });
     const ta = yield* ha.ensureThread();
     assert.equal((yield* ta.turn("first")).terminal.status, "interrupted");
-    yield* ta.turn("second", { runtimePolicy: { runtimeMode: "approval-required" } });
+    yield* ta.turn("second", {
+      runtimePolicy: { runtimeMode: "approval-required", maxRuntimeMode: "approval-required" },
+    });
     assert.deepEqual(
       aborted.calls.filter((call) => call.type === "switch_session").map((call) => call.sessionId),
       ["first"],
@@ -679,7 +938,9 @@ it.effect("tracks agentInvoked from prompt RPC response across policy refresh", 
     });
     const tl = yield* hl.ensureThread();
     assert.equal((yield* tl.turn("/local")).terminal.status, "completed");
-    yield* tl.turn("second", { runtimePolicy: { runtimeMode: "approval-required" } });
+    yield* tl.turn("second", {
+      runtimePolicy: { runtimeMode: "approval-required", maxRuntimeMode: "approval-required" },
+    });
     assert.isEmpty(localOnly.calls.filter((call) => call.type === "switch_session"));
   }).pipe(Effect.provide(Harness.testLayer())),
 );
@@ -1967,5 +2228,453 @@ it.effect("invalidates cached contextWindow when applyModelSelection switches mo
     assert.equal(live.providerTurn.tokenUsage?.autoCompactThreshold, 1_000_000 - 16_384);
     yield* turn.interrupt();
     assert.equal((yield* turn.awaitTerminal()).status, "interrupted");
+  }).pipe(Effect.provide(Harness.testLayer())),
+);
+
+it.effect(
+  "passes hybrid native-subagent and delegate_task instructions when T3 MCP is configured",
+  () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("omp-hybrid-orchestration");
+      const { adapter, launches } = yield* scenario("complete")();
+      yield* (yield* McpProviderSessions).set({
+        threadId,
+        environmentId: EnvironmentId.make("local"),
+        providerInstanceId: adapter.instanceId,
+        providerSessionId: "local",
+        endpoint: "http://127.0.0.1:42001/t3",
+        authorizationHeader: "Bearer host",
+        browserToolsAvailable: false,
+        tools: {
+          servers: [],
+          fingerprint: "empty",
+          disabledSkills: [],
+        },
+      });
+      const h = yield* Harness.open(adapter, { threadId, model: "default" });
+      yield* h.ensureThread();
+      const args = launches[0] ?? [];
+      const promptFlagIndex = args.indexOf("--append-system-prompt");
+      assert.isAtLeast(promptFlagIndex, 0);
+      const systemPrompt = args[promptFlagIndex + 1] ?? "";
+      assert.include(systemPrompt, "use your native tool for a child on your provider");
+      assert.include(systemPrompt, "Your native subagent tool is `task`.");
+      assert.include(systemPrompt, "Use `delegate_task` for background work.");
+    }).pipe(
+      Effect.provideService(FetchHttpClient.Fetch, mockMcpFetch),
+      Effect.provide(Harness.testLayer()),
+    ),
+);
+
+function makeControlledSteerFixture(options?: {
+  readonly failSteer?: (frame: Frame) => boolean;
+  readonly predictPrompt?: (frame: Frame) => Effect.Effect<unknown, OmpRpcError>;
+}) {
+  return Effect.gen(function* () {
+    const events = yield* Queue.unbounded<Frame, OmpRpcError>();
+    const started = yield* Deferred.make<void>();
+    const sentPrompts: Array<Frame> = [];
+    const seenContexts: Array<string> = [];
+    const rpc: OmpRpc = {
+      events,
+      terminate: Queue.fail(events, new OmpRpcError({ operation: "exit" })).pipe(Effect.asVoid),
+      send: () => Effect.void,
+      request: Effect.fn("ControlledSteerFixture.request")(function* (
+        frame: Frame,
+        _timeout?: number,
+        enqueued?: Effect.Effect<void>,
+      ) {
+        if (frame.type === "prompt") {
+          sentPrompts.push(frame);
+          if (frame.streamingBehavior === "steer" && options?.failSteer?.(frame)) {
+            return yield* new OmpRpcError({ operation: "prompt", rejected: true, detail: "busy" });
+          }
+          if (typeof frame.message === "string") seenContexts.push(frame.message);
+        }
+        if (enqueued) yield* enqueued;
+        if (frame.type === "get_state") return { sessionId: "steer-controlled" };
+        if (frame.type === "predict_prompt") {
+          if (options?.predictPrompt) return yield* options.predictPrompt(frame);
+          return { suggestions: [] };
+        }
+        if (frame.type === "prompt" && !frame.streamingBehavior) {
+          yield* Deferred.succeed(started, undefined);
+        }
+        return {};
+      }),
+    };
+    const adapter = yield* makeOmpRpcAdapter({
+      instanceId: ProviderInstanceId.make("ohMyPi-contract"),
+      settings,
+      environment: {},
+      windows: new Map(),
+      catalogs: new Map(),
+      connect: () => Effect.succeed(rpc),
+    });
+    return {
+      adapter,
+      events,
+      awaitStarted: Deferred.await(started),
+      sentPrompts,
+      seenContexts,
+      mainId: () => sentPrompts.find((frame) => !frame.streamingBehavior)?.id,
+      steerIds: () => sentPrompts.filter((frame) => frame.streamingBehavior === "steer"),
+    };
+  });
+}
+
+it.effect("accepts steers carrying modelSelection and exposes steer receipt capabilities", () =>
+  Effect.gen(function* () {
+    assert.isTrue(capabilities.turns.activeSteeringDuringCompaction);
+    const fix = yield* makeControlledSteerFixture();
+    const h = yield* Harness.open(fix.adapter, { model: "default" });
+    assert.isTrue(h.session.reportsSteerAcceptance);
+    const turn = yield* (yield* h.ensureThread()).startTurn("main");
+    yield* fix.awaitStarted;
+
+    const firstId = yield* turn.steer("same model", {
+      modelSelection: { instanceId: fix.adapter.instanceId, model: "default" },
+    });
+    const secondId = yield* turn.steer("next model", {
+      modelSelection: { instanceId: fix.adapter.instanceId, model: "openai/gpt-5" },
+    });
+    const steers = fix.steerIds();
+    assert.lengthOf(steers, 2);
+    assert.equal(steers[0]?.message, "same model");
+    assert.equal(steers[1]?.message, "next model");
+
+    yield* Queue.offer(fix.events, {
+      type: "prompt_result",
+      id: fix.mainId(),
+      status: "completed",
+      sessionSettled: true,
+    });
+    for (const frame of steers) {
+      yield* Queue.offer(fix.events, {
+        type: "prompt_result",
+        id: frame.id,
+        status: "completed",
+        sessionSettled: true,
+      });
+    }
+    assert.equal((yield* turn.awaitTerminal()).status, "completed");
+    const updates = h.eventsOf("steer.updated");
+    assert.deepEqual(
+      updates.filter((e) => e.messageId === firstId).map((e) => e.status),
+      ["pending", "completed"],
+    );
+    assert.deepEqual(
+      updates.filter((e) => e.messageId === secondId).map((e) => e.status),
+      ["pending", "completed"],
+    );
+  }).pipe(Effect.provide(Harness.testLayer())),
+);
+
+it.effect(
+  "emits atPromptStart receipt on steering message_start, flushes streamed text, ignores agent steering, and resolves FIFO",
+  () =>
+    Effect.gen(function* () {
+      const fix = yield* makeControlledSteerFixture();
+      const h = yield* Harness.open(fix.adapter, { model: "default" });
+      const turn = yield* (yield* h.ensureThread()).startTurn("main");
+      yield* fix.awaitStarted;
+
+      const steer1 = yield* turn.steer("first steer");
+      const steer2 = yield* turn.steer("second steer");
+
+      yield* Queue.offer(fix.events, {
+        type: "message_update",
+        messageId: "assistant-1",
+        message: { role: "assistant", content: [] },
+        assistantMessageEvent: { type: "text_delta", delta: "Working on it" },
+      });
+      yield* h.awaitEventOf(
+        "turn_item.updated",
+        (e) => e.turnItem.type === "assistant_message" && e.turnItem.streaming === true,
+      );
+
+      // Internal OMP steering with agent attribution and unmatched text must not consume user steers.
+      yield* Queue.offer(fix.events, {
+        type: "message_start",
+        message: {
+          role: "user",
+          steering: true,
+          attribution: "agent",
+          content: [{ type: "text", text: "internal notice" }],
+        },
+      });
+      // Expanded/transformed user text falls back to FIFO order.
+      yield* Queue.offer(fix.events, {
+        type: "message_start",
+        message: {
+          role: "user",
+          steering: true,
+          attribution: "user",
+          content: [{ type: "text", text: "expanded first steer" }],
+        },
+      });
+      const firstReceipt = yield* h.awaitEventOf(
+        "steer.updated",
+        (e) => e.messageId === steer1 && e.status === "completed",
+      );
+      assert.isTrue(firstReceipt.atPromptStart);
+
+      const allEvents = h.events();
+      const flushedIndex = allEvents.findIndex(
+        (e) =>
+          e.type === "turn_item.updated" &&
+          e.turnItem.type === "assistant_message" &&
+          e.turnItem.streaming === false,
+      );
+      const receiptIndex = allEvents.findIndex(
+        (e) => e.type === "steer.updated" && e.messageId === steer1 && e.status === "completed",
+      );
+      assert.isAtLeast(flushedIndex, 0);
+      assert.isBelow(flushedIndex, receiptIndex);
+
+      // Second steer completes via matching content text, and later prompt_result must not duplicate completed.
+      yield* Queue.offer(fix.events, {
+        type: "message_start",
+        message: {
+          role: "user",
+          steering: true,
+          attribution: "user",
+          content: [{ type: "text", text: "second steer" }],
+        },
+      });
+      yield* h.awaitEventOf(
+        "steer.updated",
+        (e) => e.messageId === steer2 && e.status === "completed",
+      );
+      yield* Queue.offer(fix.events, {
+        type: "prompt_result",
+        id: fix.mainId(),
+        status: "completed",
+        sessionSettled: true,
+      });
+      for (const frame of fix.steerIds()) {
+        yield* Queue.offer(fix.events, {
+          type: "prompt_result",
+          id: frame.id,
+          status: "completed",
+          sessionSettled: true,
+        });
+      }
+      assert.equal((yield* turn.awaitTerminal()).status, "completed");
+
+      const s1 = h.eventsOf("steer.updated").filter((e) => e.messageId === steer1);
+      const s2 = h.eventsOf("steer.updated").filter((e) => e.messageId === steer2);
+      assert.deepEqual(
+        s1.map((e) => [e.status, e.atPromptStart]),
+        [
+          ["pending", undefined],
+          ["completed", true],
+        ],
+      );
+      assert.deepEqual(
+        s2.map((e) => [e.status, e.atPromptStart]),
+        [
+          ["pending", undefined],
+          ["completed", true],
+        ],
+      );
+    }).pipe(Effect.provide(Harness.testLayer())),
+);
+
+it.effect(
+  "leaves unread steers pending without updating lastSteer or delivered context, and maps RPC send failures",
+  () =>
+    Effect.gen(function* () {
+      let predictCalls = 0;
+      const fix = yield* makeControlledSteerFixture({
+        predictPrompt: () => {
+          predictCalls++;
+          return Effect.succeed({ suggestions: ["After initial"] });
+        },
+      });
+      const h = yield* Harness.open(fix.adapter, {
+        model: "default",
+        promptSuggestions: Effect.succeed(true),
+      });
+      const thread = yield* h.ensureThread();
+      const turn = yield* thread.startTurn("initial prompt");
+      yield* fix.awaitStarted;
+
+      // Use a slash command so prompt suggestions would be suppressed if the unread steer overwrote lastSteer.
+      const droppedId = yield* turn.steer("/help", {
+        appContext: [{ key: "note", text: "carry me" }],
+      });
+      const droppedFrame = fix.steerIds()[0]!;
+      yield* Queue.offer(fix.events, {
+        type: "prompt_result",
+        id: droppedFrame.id,
+        status: "aborted",
+        sessionSettled: true,
+      });
+      yield* Queue.offer(fix.events, {
+        type: "message_end",
+        messageId: "m-initial",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "Initial reply" }],
+          stopReason: "stop",
+        },
+      });
+      yield* Queue.offer(fix.events, {
+        type: "prompt_result",
+        id: fix.mainId(),
+        status: "completed",
+        sessionSettled: true,
+      });
+      assert.equal((yield* turn.awaitTerminal()).status, "completed");
+      assert.deepEqual(
+        h
+          .eventsOf("steer.updated")
+          .filter((e) => e.messageId === droppedId)
+          .map((e) => e.status),
+        ["pending"],
+      );
+      assert.equal((yield* h.awaitEventOf("prompt_suggestion.updated")).text, "After initial");
+      assert.equal(predictCalls, 1);
+
+      // Context attached to the unread steer was not marked delivered, so the next turn receives it.
+      const nextTurn = yield* thread.startTurn("next prompt", {
+        appContext: [{ key: "note", text: "carry me" }],
+      });
+      const nextMain = fix.sentPrompts.at(-1)!;
+      assert.include(String(nextMain.message), "<external_note>carry me</external_note>");
+      yield* Queue.offer(fix.events, {
+        type: "prompt_result",
+        id: nextMain.id,
+        status: "completed",
+        sessionSettled: true,
+      });
+      assert.equal((yield* nextTurn.awaitTerminal()).status, "completed");
+
+      // A turn ending with an unacknowledged steer still leaves it pending (no cancelled event).
+      const orphanFix = yield* makeControlledSteerFixture();
+      const orphanH = yield* Harness.open(orphanFix.adapter, { model: "default" });
+      const orphanTurn = yield* (yield* orphanH.ensureThread()).startTurn("main");
+      yield* orphanFix.awaitStarted;
+      const orphanId = yield* orphanTurn.steer("never acked");
+      yield* orphanTurn.interrupt();
+      yield* Queue.offer(orphanFix.events, {
+        type: "prompt_result",
+        id: orphanFix.mainId(),
+        status: "aborted",
+        sessionSettled: true,
+      });
+      yield* Queue.offer(orphanFix.events, {
+        type: "prompt_result",
+        id: orphanFix.steerIds()[0]!.id,
+        status: "aborted",
+        sessionSettled: true,
+      });
+      assert.equal((yield* orphanTurn.awaitTerminal()).status, "interrupted");
+      assert.deepEqual(
+        orphanH
+          .eventsOf("steer.updated")
+          .filter((e) => e.messageId === orphanId)
+          .map((e) => e.status),
+        ["pending"],
+      );
+
+      // RPC send failure emits `completed` for normal steers and `cancelled` when requeuedIfUnread is true,
+      // and does not block finish(turn) once turn.result arrives.
+      const failFix = yield* makeControlledSteerFixture({ failSteer: () => true });
+      const failH = yield* Harness.open(failFix.adapter, { model: "default" });
+      const failTurn = yield* (yield* failH.ensureThread()).startTurn("main");
+      yield* failFix.awaitStarted;
+
+      const normalExit = yield* Effect.exit(
+        failTurn.steer("normal fail", { messageId: "m-normal-fail" as never }),
+      );
+      assert.isTrue(normalExit._tag === "Failure");
+      const requeueExit = yield* Effect.exit(
+        failTurn.steer("requeue fail", {
+          messageId: "m-requeue-fail" as never,
+          requeuedIfUnread: true,
+        }),
+      );
+      assert.isTrue(requeueExit._tag === "Failure");
+
+      yield* Queue.offer(failFix.events, {
+        type: "prompt_result",
+        id: failFix.mainId(),
+        status: "completed",
+        sessionSettled: true,
+      });
+      assert.equal((yield* failTurn.awaitTerminal()).status, "completed");
+      assert.deepEqual(
+        failH
+          .eventsOf("steer.updated")
+          .filter((e) => String(e.messageId) === "m-normal-fail")
+          .map((e) => e.status),
+        ["pending", "completed"],
+      );
+      assert.deepEqual(
+        failH
+          .eventsOf("steer.updated")
+          .filter((e) => String(e.messageId) === "m-requeue-fail")
+          .map((e) => e.status),
+        ["pending", "cancelled"],
+      );
+    }).pipe(Effect.provide(Harness.testLayer())),
+);
+
+it.effect("does not overwrite lastSteer with delegatedCompletion steers", () =>
+  Effect.gen(function* () {
+    const predictCalls: Array<Frame> = [];
+    const fix = yield* makeControlledSteerFixture({
+      predictPrompt: (frame) => {
+        predictCalls.push(frame);
+        return Effect.succeed({ suggestions: ["After user prompt"] });
+      },
+    });
+    const h = yield* Harness.open(fix.adapter, {
+      model: "default",
+      promptSuggestions: Effect.succeed(true),
+    });
+    const thread = yield* h.ensureThread();
+    const turn = yield* thread.startTurn("real user prompt");
+    yield* fix.awaitStarted;
+
+    const providerTurnId = (yield* h.awaitEventOf("provider_turn.updated")).providerTurn.id;
+    yield* h.session.steerTurn({
+      threadId: h.defaultThreadId,
+      runId: turn.runId,
+      providerThread: thread.currentProviderThread(),
+      providerTurnId,
+      message: {
+        ...Harness.turnMessage("/help"),
+        createdBy: "agent",
+        creationSource: "server",
+        delegatedCompletion: { parentRunId: turn.runId, generation: 1, taskIds: [] },
+      },
+    });
+    yield* Queue.offer(fix.events, {
+      type: "message_end",
+      messageId: "m-delegated",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "Done." }],
+        stopReason: "stop",
+      },
+    });
+    yield* Queue.offer(fix.events, {
+      type: "prompt_result",
+      id: fix.mainId(),
+      status: "completed",
+      sessionSettled: true,
+    });
+    yield* Queue.offer(fix.events, {
+      type: "prompt_result",
+      id: fix.steerIds()[0]!.id,
+      status: "completed",
+      sessionSettled: true,
+    });
+    assert.equal((yield* turn.awaitTerminal()).status, "completed");
+    assert.equal((yield* h.awaitEventOf("prompt_suggestion.updated")).text, "After user prompt");
+    assert.lengthOf(predictCalls, 1);
   }).pipe(Effect.provide(Harness.testLayer())),
 );

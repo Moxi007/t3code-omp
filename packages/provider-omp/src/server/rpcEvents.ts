@@ -18,6 +18,7 @@ import type {
   ProviderAdapterTurnInput,
 } from "@t3tools/provider-core/server/ProviderAdapter";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
+import { MCP_APP_OUTPUT_KEY, claudeMcpToolName } from "@t3tools/shared/mcpApp";
 import {
   makeSubagentChildThread,
   makeSubagentConversationArtifacts,
@@ -25,6 +26,7 @@ import {
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as DateTime from "effect/DateTime";
 import { field, stringField } from "./generation.ts";
+import type { OmpMcpToolResult } from "./mcp.ts";
 import type { Frame } from "./rpc.ts";
 import { OMP_PROVIDER as driver } from "./status.ts";
 
@@ -68,6 +70,7 @@ export interface OmpSubagentThread {
   readonly childTurnId: ProviderTurnId;
   readonly providerThread: OrchestrationV2ProviderThread;
   readonly providerTurn: OrchestrationV2ProviderTurn;
+  readonly toolName: (toolCallId: string) => string | undefined;
   readonly handleEvent: (event: Frame, now: DateTime.Utc) => void;
   readonly flush: (now: DateTime.Utc, status: OrchestrationV2Subagent["status"]) => void;
   readonly emitBackfillMessage: (
@@ -95,6 +98,8 @@ function makeStreamProjector(config: {
   readonly ids: IdAllocatorV2["Service"];
   readonly emit: (event: ProviderAdapterEvent) => void;
   readonly skipTodoTool?: boolean;
+  /** Trusted T3-side results recorded by T3 for one host tool call. */
+  readonly takeToolResult?: (toolCallId: string) => OmpMcpToolResult | undefined;
 }) {
   const { ids, emit, threadId, runId, providerThreadId, providerTurnId, rootNodeId } = config;
   const ordinals = new Map<string, number>();
@@ -107,6 +112,9 @@ function makeStreamProjector(config: {
   const common = { threadId, runId, providerThreadId, providerTurnId };
   const parts = new Map<string, Part>();
   const tools = new Map<string, { name: string; args: unknown; start: DateTime.Utc }>();
+  const settledTools = new Set<string>();
+  // Keep task call args after tool_execution_end so detached/async children still resolve metadata.
+  const taskCalls = new Map<string, unknown>();
   let messageIndex = 0;
   let lastAnswer = "";
   let lastFailure: string | undefined;
@@ -279,29 +287,54 @@ function makeStreamProjector(config: {
   function tool(event: Frame, now: DateTime.Utc, interrupted = false) {
     const id = stringField(event, "toolCallId");
     if (!id) return;
+    if (!interrupted && settledTools.has(id)) return;
     const entry = tools.get(id) ?? {
       name: stringField(event, "toolName") ?? "tool",
       args: event.args,
       start: now,
     };
-    const final = event.type === "tool_execution_end" || interrupted;
-    if (final) tools.delete(id);
-    else tools.set(id, entry);
+    const result = event.type === "tool_execution_end" ? event.result : event.partialResult;
+    // OMP async tools (e.g. `task`, background `bash`) return `tool_execution_end` with
+    // `details.async.state === "running"` when spawned, then deliver terminal state via
+    // `tool_execution_update` (`completed` / `failed` / `cancelled`) without a second end frame.
+    const asyncState = interrupted
+      ? undefined
+      : stringField(field(field(result, "details"), "async"), "state");
+    const asyncTerminal =
+      asyncState === "completed" || asyncState === "failed" || asyncState === "cancelled";
+    const asyncRunning = asyncState === "running" && event.isError !== true;
+    const final =
+      interrupted ||
+      (event.type === "tool_execution_end" && !asyncRunning) ||
+      (event.type === "tool_execution_update" && asyncTerminal);
+    if (entry.name === "task" && entry.args !== undefined) taskCalls.set(id, entry.args);
+    if (final) {
+      tools.delete(id);
+      settledTools.add(id);
+    } else {
+      tools.set(id, entry);
+    }
     if (config.skipTodoTool && !interrupted && isTodoSnapshot(event, entry.name)) {
       return;
     }
+    const status: ItemStatus = interrupted
+      ? "interrupted"
+      : !final
+        ? "running"
+        : asyncState === "cancelled"
+          ? "cancelled"
+          : asyncState === "failed" || event.isError === true
+            ? "failed"
+            : "completed";
     const key = `tool:${id}`;
-    const base = item(
-      key,
-      "tool_call",
-      interrupted ? "interrupted" : !final ? "running" : event.isError ? "failed" : "completed",
-      entry.start,
-      now,
-    );
-    const result = final ? event.result : event.partialResult;
+    const base = item(key, "tool_call", status, entry.start, now);
     const output = contentText(field(result, "content")).slice(-65536);
     const { name, args } = entry;
     const path = stringField(args, "path");
+    // Never trust upstream `details` or echoed metadata: the app reference and raw result
+    // come from the record T3 wrote for this toolCallId when it ran the host call.
+    const toolResult = final ? config.takeToolResult?.(id) : undefined;
+    const appReference = interrupted ? undefined : toolResult?.app;
     let turnItem: OrchestrationV2TurnItem;
     if (name === "bash" || name === "powershell") {
       const code = field(field(result, "details"), "exitCode");
@@ -326,22 +359,50 @@ function makeStreamProjector(config: {
         ...(name === "edit" ? { operation: "edit" } : {}),
       };
     } else {
+      const appToolName =
+        appReference === undefined
+          ? name
+          : claudeMcpToolName(appReference.server, appReference.tool);
       turnItem = {
         ...base,
         type: "dynamic_tool",
         title: name,
-        toolName: name,
+        toolName: appToolName,
         input: args ?? {},
-        ...mcpToolPresentation({ toolName: name }),
-        ...(output ? { output } : {}),
+        ...mcpToolPresentation({ toolName: appToolName }),
+        ...(appReference === undefined
+          ? output
+            ? { output }
+            : {}
+          : {
+              output: {
+                [MCP_APP_OUTPUT_KEY]: appReference,
+                result: {
+                  content: toolResult?.result.content ?? [],
+                  ...(toolResult?.result.structuredContent === undefined
+                    ? {}
+                    : { structuredContent: toolResult.result.structuredContent }),
+                  ...(toolResult?.result._meta === undefined
+                    ? {}
+                    : { _meta: toolResult.result._meta }),
+                  ...(toolResult?.result.isError === true || event.isError === true
+                    ? { isError: true }
+                    : {}),
+                },
+              },
+            }),
       };
     }
     emit({ type: "turn_item.updated", driver, turnItem });
   }
 
-  function flushParts(now: DateTime.Utc) {
+  function flushTextParts(now: DateTime.Utc) {
     for (const [key, part] of parts) publish(key, part, now, false);
     parts.clear();
+  }
+
+  function flushParts(now: DateTime.Utc) {
+    flushTextParts(now);
     for (const toolCallId of tools.keys()) tool({ toolCallId }, now, true);
   }
 
@@ -352,6 +413,14 @@ function makeStreamProjector(config: {
     message,
     tool,
     toolName: (toolCallId: string) => tools.get(toolCallId)?.name,
+    taskAt(toolCallId: string, index: unknown): unknown {
+      const args = taskCalls.get(toolCallId);
+      if (args === undefined) return;
+      const tasks = field(args, "tasks");
+      if (!Array.isArray(tasks)) return args;
+      if (typeof index === "number" && Number.isSafeInteger(index)) return tasks[index];
+    },
+    flushTextParts,
     flushParts,
     ordinalsSize: () => ordinals.size,
     get usage() {
@@ -376,6 +445,7 @@ export interface OmpTurn {
   readonly ordinal: (key: string) => number;
   readonly toolName: (toolCallId: string) => string | undefined;
   readonly handle: (frame: Frame, now: DateTime.Utc) => void;
+  readonly flushStreamedParts: (now: DateTime.Utc) => void;
   readonly flush: (now: DateTime.Utc) => void;
   readonly agents: ReadonlyMap<string, OrchestrationV2Subagent>;
   readonly subagentThreads: ReadonlyMap<string, OmpSubagentThread>;
@@ -402,12 +472,17 @@ export interface OmpTurn {
   result?: Frame;
 }
 
+export interface OmpTurnMcpResults {
+  readonly takeToolResult: (toolCallId: string) => OmpMcpToolResult | undefined;
+}
+
 export function makeOmpTurn(
   input: ProviderAdapterTurnInput,
   instanceId: ProviderInstanceId,
   ids: IdAllocatorV2["Service"],
   startedAt: DateTime.Utc,
   emit: (event: ProviderAdapterEvent) => void,
+  mcp?: OmpTurnMcpResults,
 ): OmpTurn {
   const { threadId, runId, rootNodeId, providerThread } = input;
   const nativeTurnId = `${providerThread.id}:attempt:${input.attemptId}`;
@@ -434,6 +509,7 @@ export function makeOmpTurn(
     ids,
     emit,
     skipTodoTool: true,
+    ...(mcp === undefined ? {} : { takeToolResult: mcp.takeToolResult }),
   });
   const agents = new Map<string, OrchestrationV2Subagent>();
   const agentParents = new Map<string, string>();
@@ -514,6 +590,7 @@ export function makeOmpTurn(
         ordinalBase: 100,
         ids,
         emit,
+        ...(mcp === undefined ? {} : { takeToolResult: mcp.takeToolResult }),
       });
       let currentProviderThread = childProviderThread;
       let currentProviderTurn = childTurn;
@@ -535,6 +612,7 @@ export function makeOmpTurn(
         promptSent: undefined,
         titleSent: title,
         modelSent: model,
+        toolName: childProjector.toolName,
         handleEvent: (event, at) => {
           switch (event.type) {
             case "message_update":
@@ -692,7 +770,7 @@ export function makeOmpTurn(
         }),
       });
     }
-    if (meta.prompt && record.promptSent === undefined) {
+    if (meta.prompt && record.promptSent !== meta.prompt) {
       record.promptSent = meta.prompt;
       const nativeId = `${nativeTurnId}:child:${id}:prompt`;
       const artifacts = makeSubagentConversationArtifacts({
@@ -740,6 +818,7 @@ export function makeOmpTurn(
     now: DateTime.Utc,
     meta: {
       readonly parent: string | undefined;
+      readonly agentRole: string | undefined;
       readonly prompt: string;
       readonly title: string | null;
       readonly model: string | null;
@@ -766,6 +845,7 @@ export function makeOmpTurn(
       driver,
       providerInstanceId: instanceId,
       childThreadId: childRecord.childThreadId,
+      ...(meta.agentRole ? { agentRole: meta.agentRole } : {}),
       title: meta.title,
       prompt: meta.prompt,
       result: meta.result,
@@ -798,6 +878,18 @@ export function makeOmpTurn(
     }
   }
 
+  function taskPrompt(task: unknown): string | undefined {
+    const direct = stringField(task, "task")?.trim();
+    if (direct) return direct;
+    const steps = field(task, "steps");
+    if (!Array.isArray(steps)) return undefined;
+    const joined = steps
+      .map((step) => (typeof step === "string" ? step.trim() : ""))
+      .filter(Boolean)
+      .join("\n");
+    return joined || undefined;
+  }
+
   function subagent(
     kind: "subagent_lifecycle" | "subagent_progress",
     payload: unknown,
@@ -815,16 +907,37 @@ export function makeOmpTurn(
     const parent = stringField(payload, "parentToolCallId") ?? agentParents.get(id);
     if (parent !== undefined) agentParents.set(id, parent);
     const status = settled ? prev.status : nextStatus;
+    // The parent call carries the requested name. OMP can suffix its native id
+    // to resolve collisions, and lifecycle updates can omit the assignment.
+    const task = parent ? main.taskAt(parent, field(payload, "index")) : undefined;
+    const title = stringField(task, "name")?.trim() || prev?.title || id;
+    const agentRole =
+      stringField(payload, "agent")?.trim() ||
+      stringField(progress, "agent")?.trim() ||
+      prev?.agentRole ||
+      stringField(task, "agent")?.trim();
     const prompt =
-      stringField(payload, "task") ?? prev?.prompt ?? stringField(payload, "description") ?? id;
-    const title = stringField(payload, "agent") ?? prev?.title ?? id;
+      taskPrompt(task) ||
+      stringField(payload, "assignment")?.trim() ||
+      stringField(progress, "assignment")?.trim() ||
+      stringField(payload, "task")?.trim() ||
+      stringField(progress, "task")?.trim() ||
+      prev?.prompt ||
+      stringField(payload, "description")?.trim() ||
+      stringField(progress, "description")?.trim() ||
+      "";
     const detail =
       stringField(progress, "lastIntent") ??
       stringField(progress, "lastTool") ??
       stringField(progress, "currentTool") ??
       prev?.progress;
     const result = stringField(progress, "result") ?? prev?.result ?? null;
-    const model = stringField(progress, "model") ?? prev?.model ?? null;
+    const model =
+      stringField(progress, "resolvedModel")?.trim() ||
+      stringField(progress, "model")?.trim() ||
+      stringField(progress, "modelOverride")?.trim() ||
+      prev?.model ||
+      null;
     const startedAt = prev?.startedAt ?? now;
     const parentNodeId = parent
       ? ids.derive.nodeFromProviderItem(main.keyFor(`tool:${parent}`))
@@ -834,6 +947,7 @@ export function makeOmpTurn(
       prev.status === status &&
       prev.prompt === prompt &&
       prev.title === title &&
+      prev.agentRole === agentRole &&
       prev.model === model &&
       prev.result === result &&
       prev.progress === detail &&
@@ -843,6 +957,7 @@ export function makeOmpTurn(
     const completedAt = settled && prev.completedAt !== null ? prev.completedAt : undefined;
     writeSubagent(id, status, now, {
       parent,
+      agentRole,
       prompt,
       title,
       model,
@@ -954,6 +1069,7 @@ export function makeOmpTurn(
       if (!activeStatus(agent.status)) continue;
       writeSubagent(id, "interrupted", now, {
         parent: agentParents.get(id),
+        agentRole: agent.agentRole,
         prompt: agent.prompt,
         title: agent.title,
         model: agent.model,
@@ -969,8 +1085,17 @@ export function makeOmpTurn(
     turn,
     nativeTurnId,
     ordinal: main.ordinal,
-    toolName: main.toolName,
+    toolName: (toolCallId: string) => {
+      const own = main.toolName(toolCallId);
+      if (own !== undefined) return own;
+      for (const child of subagentThreads.values()) {
+        const found = child.toolName(toolCallId);
+        if (found !== undefined) return found;
+      }
+      return undefined;
+    },
     handle,
+    flushStreamedParts: (now: DateTime.Utc) => main.flushTextParts(now),
     flush,
     agents,
     subagentThreads,

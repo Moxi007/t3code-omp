@@ -34,6 +34,72 @@ vi.mock(import("../../state/orchestration"), async (importOriginal) => {
 import { render } from "../../../test/render";
 import { backgroundWorkNowItems } from "./ThreadActivityBanners";
 import { ThreadNow } from "./ThreadNow";
+import { SubagentTurnItemLink } from "./V2LifecycleRow";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+
+it.each([1280, 390])(
+  "shows the native task, role, assignment and live tool separately at %ipx",
+  async (width) => {
+    const previous = { width: window.innerWidth, height: window.innerHeight };
+    await using _restore = {
+      [Symbol.asyncDispose]: () => page.viewport(previous.width, previous.height),
+    };
+    await page.viewport(width, 800);
+    const parentRef = scopeThreadRef(EnvironmentId.make("mac"), ThreadId.make("parent"));
+    const now = DateTime.makeUnsafe("2026-11-09T00:00:00Z");
+    const item = {
+      id: TurnItemId.make("omp-child"),
+      threadId: parentRef.threadId,
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "running",
+      title: "CheckUsage",
+      agentRole: "scout",
+      startedAt: now,
+      updatedAt: now,
+      completedAt: null,
+      type: "subagent",
+      subagentId: NodeId.make("omp-task"),
+      origin: "provider_native",
+      driver: ProviderDriverKind.make("ohMyPi"),
+      providerInstanceId: ProviderInstanceId.make("ohMyPi"),
+      childThreadId: ThreadId.make("child"),
+      prompt: "Check quota window resets",
+      progress: "grep",
+      result: null,
+    } as const;
+    const onOpenThread = vi.fn();
+    await using screen = await render(
+      <div className="mx-auto max-w-2xl p-3">
+        <SubagentTurnItemLink parentRef={parentRef} item={item} onOpenThread={onOpenThread} />
+        <SubagentTurnItemLink
+          parentRef={parentRef}
+          item={item}
+          onOpenThread={onOpenThread}
+          background={{ childThreadId: item.childThreadId, fallbackTitle: "Task", action: null }}
+        />
+      </div>,
+    );
+    const timeline = screen.getByRole("button", { name: "Open CheckUsage", exact: true });
+    const background = screen.getByRole("button", {
+      name: "Open subagent: CheckUsage",
+      exact: true,
+    });
+    for (const row of [timeline, background]) {
+      for (const text of [item.title, item.agentRole, item.prompt, item.progress]) {
+        await expect.element(row.getByText(text, { exact: true })).toBeVisible();
+      }
+    }
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(width + 1);
+    await timeline.click();
+    expect(onOpenThread).toHaveBeenCalledWith(item.childThreadId, undefined, "primary");
+  },
+);
 
 it("offers to open a subagent running in a linked environment", async () => {
   const remoteItemId = TurnItemId.make("subagent-item-1");

@@ -269,7 +269,7 @@ import {
 import { rememberCopiedComposerAttachments } from "~/lib/copiedComposerAttachments";
 import { useThreadContextDrop, threadContextDropTargetProps } from "./threadContextDrag";
 import { droppedThreadContextRecord } from "./threadContextDrop.logic";
-import { readThreadShell } from "~/state/entities";
+import { readThreadShell, useServerConfigs } from "~/state/entities";
 import { useLinkedEnvironments } from "~/state/peerLinks";
 import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
 import { threadContextAttachment } from "~/lib/threadContextAttachment";
@@ -296,6 +296,8 @@ import { ComposerFooterPrimaryActions } from "./ComposerFooterControls";
 import { FileLinkOpenerContext } from "../files/fileLinkOpener";
 import { openFileLinkFromChat } from "../files/FilePreviewDialog";
 import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
+import { OmpLoopPanel } from "./OmpLoopPanel";
+import { useOmpWordPrediction } from "./useOmpWordPrediction";
 import { resolveComposerMenuActiveItemId } from "./composerMenuHighlight";
 import { buildPullRequestReferenceContext } from "../pullRequest/pullRequestDetail.logic";
 import { getComposerPromptInjectionState, getComposerReasoningStep } from "./composerProviderState";
@@ -1447,6 +1449,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isLiteralPendingAnswer ? null : detectComposerTrigger(prompt, prompt.length),
   );
   const [composerHighlightedItemId, setComposerHighlightedItemId] = useState<string | null>(null);
+  const [ompLoopRefresh, setOmpLoopRefresh] = useState<{
+    readonly threadId: ThreadId | null;
+    readonly token: number;
+  }>({ threadId: null, token: 0 });
   const composerSuggestionId = useId();
   const composerSuggestionListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-suggestions`;
   const promptHistoryPositionRef = useRef<{
@@ -1502,6 +1508,24 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
   const backgroundThread = use(BackgroundThreadContext);
   const hiddenThread = use(HiddenThreadContext);
+  const serverSettings = useServerConfigs().get(environmentId)?.settings;
+  // OMP native word completion runs only for a live OMP thread, and follows the global
+  // prediction switch shared with prompt suggestions.
+  const wordPrediction = useOmpWordPrediction({
+    environmentId,
+    threadId: activeThreadId,
+    instanceId: selectedInstanceId,
+    enabled:
+      routeKind === "server" &&
+      activeThreadId !== null &&
+      !hiddenThread &&
+      selectedProviderEntry !== undefined &&
+      selectedProvider === "ohMyPi" &&
+      canOperateThread &&
+      activePendingProgress === null &&
+      !isLiteralPendingAnswer &&
+      serverSettings?.promptSuggestionsEnabled === true,
+  });
   // The window that shows this composer: a thread pop-out's keys and focus are its own.
   const view = useOwnerWindow();
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to keydown, window blur and the desktop paste-as-text event to arm plain-text paste
@@ -3164,9 +3188,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       onResume();
       return true;
     }
+    const submittedPrompt = promptRef.current;
     const submission = submitComposerDraft({
       resolve: m,
-      prompt: promptRef.current,
+      prompt: submittedPrompt,
       submissionTarget,
       event,
       onSend: (sendEvent) => {
@@ -3187,6 +3212,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     });
     setComposerSubmissionError(submission.validationMessage);
     if (!submission.didDispatch) return false;
+    if (/^\/loop(?:\s|$)/.test(submittedPrompt.trimStart())) {
+      setOmpLoopRefresh((current) => ({
+        threadId: activeThreadId,
+        token: current.token + 1,
+      }));
+    }
     onTypingGuardSend();
     if (shouldBlurMobileComposerOnSubmit()) {
       blurMobileComposerAfterSend();
@@ -3256,6 +3287,43 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     );
   };
   const submitCitationAndSendStable = useStableCallback(submitCitationAndSend);
+  const readOmpLoopPrompt = useStableCallback(() => promptRef.current);
+  // Starting a loop uses the composer's own send path: the `/loop` message replaces the draft
+  // (which becomes the loop prompt) and goes through the same validation and send as typed text.
+  const sendOmpLoopCommand = useStableCallback((command: string): boolean => {
+    if (
+      !canOperateThread ||
+      submissionBlocked ||
+      composerSendHeld ||
+      activePendingProgress !== null ||
+      isEditingQueuedMessage ||
+      !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
+    ) {
+      return false;
+    }
+    const previous = promptRef.current;
+    const replaced = applyPromptReplacementStable(0, previous.length, command, {
+      focusEditorAfterReplace: false,
+      expandedCursorAfterReplace: command.length,
+    });
+    if (!replaced) return false;
+    const sent = submitComposerStable(
+      undefined,
+      resolveComposerDispatchMode({
+        running: phase === "running" || phase === "connecting",
+        alternateModifier: false,
+        activeTurnDefault: followUpBehavior,
+        canSteer,
+      }),
+    );
+    if (!sent && promptRef.current === command) {
+      applyPromptReplacementStable(0, command.length, previous, {
+        focusEditorAfterReplace: false,
+        expandedCursorAfterReplace: previous.length,
+      });
+    }
+    return sent;
+  });
   // A question or another thread took the editor while a citation comment was
   // unsaved. Keep the comment in the prompt that comes back afterward.
   const saveCitationDraftToPrompt = (
@@ -3551,6 +3619,30 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       />
     </RuntimeModeLimitsTargetContext>
   );
+  const ompLoopPanel =
+    !hiddenThread &&
+    canOperateThread &&
+    routeKind === "server" &&
+    activeThreadId !== null &&
+    selectedProviderEntry !== undefined &&
+    selectedProvider === "ohMyPi" ? (
+      <OmpLoopPanel
+        key={`${environmentId}:${activeThreadId}:${selectedInstanceId}`}
+        environmentId={environmentId}
+        threadId={activeThreadId}
+        instanceId={selectedInstanceId}
+        turnActive={phase === "running" || phase === "connecting"}
+        disabled={
+          submissionBlocked ||
+          composerSendHeld ||
+          activePendingProgress !== null ||
+          isEditingQueuedMessage
+        }
+        refreshToken={ompLoopRefresh.threadId === activeThreadId ? ompLoopRefresh.token : 0}
+        getPrompt={readOmpLoopPrompt}
+        sendLoopCommand={sendOmpLoopCommand}
+      />
+    ) : null;
   // An open question owns the space above the composer. Only a machine problem,
   // which is why an answer could not go through, stays beside it.
   const replyTo = composerDraft?.replyTo ?? null;
@@ -5175,6 +5267,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           onPickFiles={addComposerAttachmentsAndFocus}
         />
       ) : null}
+      {ompLoopPanel}
       <div className="relative">
         <div
           data-chat-composer-main-surface="true"
@@ -5403,6 +5496,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     className={cn(showMobilePendingAnswerActions && "max-sm:pb-12")}
                     onChange={onPromptChangeStable}
                     onCommandKeyDown={onComposerCommandKeyStable}
+                    wordPrediction={wordPrediction}
                     onPageScrollKeyDown={onPageScrollKeyDown}
                     onPageScrollKeyUp={onPageScrollKeyUp}
                     onPageScrollRelease={onPageScrollRelease}

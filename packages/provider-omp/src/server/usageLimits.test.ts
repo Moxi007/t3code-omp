@@ -67,6 +67,31 @@ it.effect("parses multi-provider OMP usage JSON into normalized T3 windows", () 
   }),
 );
 
+it.effect("keeps same-named windows for different models on one upstream", () =>
+  Effect.sync(() => {
+    const limits = parseOmpUsageLimitsJson(
+      JSON.stringify({
+        reports: [
+          {
+            provider: "vendor",
+            limits: ["one", "vendor/two"].map((modelId) => ({
+              id: "week",
+              scope: { modelId },
+              status: "exhausted",
+            })),
+          },
+        ],
+      }),
+      CHECKED_AT,
+    );
+    assert.deepEqual(
+      limits.windows.map((w) => w.modelIds),
+      [["vendor/one"], ["vendor/two"]],
+    );
+    assert.notEqual(limits.windows[0]?.id, limits.windows[1]?.id);
+  }),
+);
+
 it.effect("returns unsupported when reports are empty and probeFailed on bad JSON", () =>
   Effect.gen(function* () {
     assert.equal(

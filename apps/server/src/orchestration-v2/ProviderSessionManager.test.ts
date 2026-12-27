@@ -3,6 +3,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import type { ThreadToolOverrides, McpServerProjectOverrides } from "@t3tools/contracts/agentTools";
+import type { ManagedPolicySummary } from "@t3tools/contracts/managedPolicy";
 import {
   EnvironmentId,
   EventId,
@@ -56,6 +57,8 @@ import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as McpClientOAuth from "../mcp/McpClientOAuth.ts";
+import * as McpGateway from "../mcp/McpGateway.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -752,6 +755,8 @@ function layerTest(input: {
   readonly commandOutputLayer?: Layer.Layer<CommandOutputHub.CommandOutputHub>;
   readonly toolCallSweepGate?: ToolCallSweepGate;
   readonly fileSystemLayer?: Layer.Layer<FileSystem.FileSystem>;
+  readonly mcpClientOAuthLayer?: Layer.Layer<McpClientOAuth.McpClientOAuth>;
+  readonly mcpGatewayLayer?: Layer.Layer<McpGateway.McpGateway>;
 }) {
   const layerConfiguredEventSink =
     input.flakyReleaseWrites !== undefined
@@ -894,6 +899,8 @@ function layerTest(input: {
             ? []
             : [layerGatedToolCallSweepProjectionStore(input.toolCallSweepGate)]),
           ...(input.fileSystemLayer === undefined ? [] : [input.fileSystemLayer]),
+          ...(input.mcpClientOAuthLayer === undefined ? [] : [input.mcpClientOAuthLayer]),
+          ...(input.mcpGatewayLayer === undefined ? [] : [input.mcpGatewayLayer]),
         ),
       ),
     ),
@@ -3784,4 +3791,103 @@ it.effect("ProviderSessionManagerV2 sends the feedback mode with every turn it s
       Effect.scoped,
     );
   }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 shares OAuth with agents only when the gateway does not serve the session",
+  () =>
+    Effect.gen(function* () {
+      const calls: Array<string> = [];
+      const oauth = McpClientOAuth.McpClientOAuth.of({
+        start: () =>
+          Effect.sync(() => {
+            calls.push("start");
+            return { authorizationUrl: "https://docs.example/authorize" };
+          }),
+        complete: () => Effect.void,
+        status: () => Effect.succeed("signedOut"),
+        accessToken: () => Effect.undefined,
+        holdsToken: () => Effect.succeed(false),
+        signOut: () => Effect.void,
+      });
+      const oauthLayer = Layer.succeed(McpClientOAuth.McpClientOAuth, oauth);
+      const readConfig = (policy: ManagedPolicySummary | undefined, withGateway: boolean) =>
+        Effect.gen(function* () {
+          const state = yield* Ref.make(emptyState);
+          const mcpConfigs = yield* Ref.make<
+            ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
+          >([]);
+          const threadId = ThreadId.make(
+            withGateway ? "thread-mcp-gateway-on" : "thread-mcp-gateway-off",
+          );
+          yield* Effect.gen(function* () {
+            const eventSink = yield* EventSink.EventSinkV2;
+            const idAllocator = yield* IdAllocator.IdAllocatorV2;
+            const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+            const now = yield* DateTime.now;
+            const providerSessionId = yield* idAllocator.allocate.providerSession({
+              providerInstanceId: modelSelection.instanceId,
+              threadId,
+            });
+            yield* eventSink.write({
+              events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+            });
+            yield* manager
+              .open({ threadId, providerSessionId, modelSelection, runtimePolicy })
+              .pipe(Effect.ignore);
+          }).pipe(
+            Effect.provide(
+              layerTest({
+                state,
+                idleTimeoutMs: 1_000,
+                mcpConfigs,
+                serverSettingsLayer: ServerSettings.layerTest(
+                  {
+                    mcpServers: {
+                      docs: {
+                        enabled: true,
+                        transport: {
+                          type: "http",
+                          url: "https://docs.example/mcp",
+                          headers: [],
+                        },
+                      },
+                    },
+                  },
+                  policy,
+                ),
+                mcpClientOAuthLayer: oauthLayer,
+                ...(withGateway
+                  ? { mcpGatewayLayer: McpGateway.layer.pipe(Layer.provide(oauthLayer)) }
+                  : {}),
+              }),
+            ),
+          );
+          return (yield* Ref.get(mcpConfigs))[0];
+        });
+
+      const denied: ManagedPolicySummary = {
+        organization: "Acme",
+        lockedSettings: [],
+        limits: { mcpGateway: false },
+      };
+      const gatewayOff = yield* readConfig(denied, false);
+      assert.isDefined(gatewayOff?.mcpOAuth);
+      assert.isDefined(gatewayOff?.announceMcpSignIn);
+      const server = gatewayOff?.tools?.servers[0];
+      assert.isDefined(server);
+      if (server !== undefined && gatewayOff?.mcpOAuth !== undefined) {
+        assert.deepEqual(yield* gatewayOff.mcpOAuth.start(server), {
+          authorizationUrl: "https://docs.example/authorize",
+        });
+      }
+
+      const gatewayOn = yield* readConfig(undefined, true);
+      assert.isUndefined(gatewayOn?.mcpOAuth);
+      assert.isDefined(gatewayOn?.announceMcpSignIn);
+      if (gatewayOn?.announceMcpSignIn !== undefined) {
+        yield* gatewayOn.announceMcpSignIn("docs");
+      }
+      assert.deepEqual(calls, ["start"]);
+    }),
 );

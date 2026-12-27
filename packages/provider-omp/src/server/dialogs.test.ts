@@ -80,6 +80,10 @@ describe("parseOmpDialog approvals", () => {
     );
     expect(dialog.requestKind).toBe("file-change");
     expect(dialog.title).toBe("Allow edit?\n\nEdit src/app.ts?");
+    expect(dialog.options).toEqual([
+      { decision: "accept", label: "Approve" },
+      { decision: "decline", label: "Deny" },
+    ]);
     expect(reply(dialog, { decision: "accept" })).toEqual({
       type: "extension_ui_response",
       id: "ui-confirm",
@@ -117,6 +121,7 @@ describe("parseOmpDialog approvals", () => {
     );
     expect(dialog.requestKind).toBe("command");
     expect(dialog.title).toBe("Allow tool: bash\nCommand: rm -rf ./tmp");
+    expect(dialog.options).toBeUndefined();
     expect(reply(dialog, { decision: "accept" })).toEqual({
       type: "extension_ui_response",
       id: "ui-tool",
@@ -151,6 +156,10 @@ describe("parseOmpDialog approvals", () => {
       ),
     );
     expect(edit.requestKind).toBe("file-change");
+    expect(edit.options).toEqual([
+      { decision: "accept", label: "Approve" },
+      { decision: "decline", label: "Deny" },
+    ]);
     expect(reply(edit, { decision: "accept" })).toEqual({
       type: "extension_ui_response",
       id: "ui-edit",
@@ -169,6 +178,12 @@ describe("parseOmpDialog approvals", () => {
       ),
     );
     expect(dialog.requestKind).toBe("file-change");
+    expect(dialog.options).toEqual([
+      { decision: "accept", label: "Approve Once" },
+      { decision: "acceptForSession", label: "Approve File" },
+      { decision: "acceptAlways", label: "Always Approve File" },
+      { decision: "decline", label: "Deny" },
+    ]);
     expect(reply(dialog, { decision: "accept" })).toEqual({
       type: "extension_ui_response",
       id: "ui-grant",
@@ -204,6 +219,10 @@ describe("parseOmpDialog approvals", () => {
     );
     expect(dialog.requestKind).toBe("command");
     expect(dialog.title).toBe('Approve plan "Ship it" and start implementation?\n\n# Plan');
+    expect(dialog.options).toEqual([
+      { decision: "accept", label: "Approve and execute" },
+      { decision: "decline", label: "Refine plan" },
+    ]);
     expect(reply(dialog, { decision: "accept" })).toEqual({
       type: "extension_ui_response",
       id: "ui-plan",

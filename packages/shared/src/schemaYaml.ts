@@ -5,6 +5,10 @@ import * as SchemaIssue from "effect/SchemaIssue";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import {
   YAMLParseError,
+  isMap,
+  isScalar,
+  isSeq,
+  parseDocument,
   parse as parseYamlString,
   stringify as stringifyYamlValue,
   type CreateNodeOptions,
@@ -14,6 +18,10 @@ import {
   type ToJSOptions,
   type ToStringOptions,
 } from "yaml";
+
+// Lossless document editing (comments, order and unknown fields preserved) for server-side config files.
+export { isMap, isScalar, isSeq, parseDocument };
+export type { Document as YamlDocument } from "yaml";
 
 export type YamlParseOptions = ParseOptions & DocumentOptions & SchemaOptions & ToJSOptions;
 export type YamlStringifyOptions = DocumentOptions &

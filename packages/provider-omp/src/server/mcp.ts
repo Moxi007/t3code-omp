@@ -2,6 +2,12 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Stdio MCP servers are child processes and this bridge receives no ChildProcessSpawner environment.
 import * as NodeChildProcess from "node:child_process";
 import type { McpStdioTransport, ResolvedMcpServer } from "@t3tools/contracts/agentTools";
+import type { ProviderThreadId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  mcpAppToolCallableByApp,
+  mcpAppToolResourceUri,
+  type McpAppReference,
+} from "@t3tools/shared/mcpApp";
 import { mcpServerVariableRecord } from "@t3tools/contracts/agentTools";
 import type { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSessions";
 import { MCP_TOOL_EXPOSURE_HEADER } from "@t3tools/provider-core/server/mcpSession";
@@ -23,12 +29,15 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import type { OmpRpc } from "./rpc.ts";
 
 export class OmpMcpError extends Schema.TaggedError<OmpMcpError>()("OmpMcpError", {
   operation: Schema.String,
   detail: Schema.optional(Schema.String),
+  /** The user's MCP server asked for a sign-in; the thread can offer one. */
+  signInRequired: Schema.optional(Schema.Boolean),
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {
@@ -36,10 +45,16 @@ export class OmpMcpError extends Schema.TaggedError<OmpMcpError>()("OmpMcpError"
   }
 }
 
-const mcpError = (operation: string, detail?: string, cause?: unknown): OmpMcpError =>
+const mcpError = (
+  operation: string,
+  detail?: string,
+  cause?: unknown,
+  signInRequired = false,
+): OmpMcpError =>
   new OmpMcpError({
     operation,
     ...(detail === undefined ? {} : { detail }),
+    ...(signInRequired ? { signInRequired: true } : {}),
     ...(cause === undefined ? {} : { cause }),
   });
 
@@ -49,9 +64,12 @@ const T3_MCP_SERVER_NAME = "t3-code";
 const MCP_PROTOCOL_VERSION = "2025-06-18";
 const MCP_STARTUP_TIMEOUT = "30 seconds";
 const CANCEL_NOTIFICATION_TIMEOUT = "2 seconds";
+const MCP_APP_TOOL_TIMEOUT = "60 seconds";
+const MCP_APP_RESOURCE_TIMEOUT = "20 seconds";
 const MAX_TOOL_PAGES = 100;
 const MAX_HOST_TOOL_NAME_LENGTH = 64;
 const MAX_HOST_TOOL_REGISTRATION_ATTEMPTS = 8;
+const MAX_KEPT_TOOL_RESULTS = 256;
 
 type JsonObject = Record<string, unknown>;
 
@@ -60,6 +78,8 @@ interface McpToolInfo {
   readonly description?: string;
   readonly title?: string;
   readonly inputSchema?: unknown;
+  readonly _meta?: unknown;
+  readonly annotations?: unknown;
 }
 
 type McpToolCallResult = JsonObject;
@@ -71,6 +91,9 @@ interface McpConnection {
     name: string,
     args: Readonly<JsonObject>,
   ) => Effect.Effect<McpToolCallResult, OmpMcpError>;
+  readonly readResource: (
+    uri: string,
+  ) => Effect.Effect<{ readonly contents: ReadonlyArray<unknown> }, OmpMcpError>;
 }
 
 interface HostToolDefinition {
@@ -93,22 +116,68 @@ interface HostToolResult {
 interface RegisteredTool {
   readonly connection: McpConnection;
   readonly mcpName: string;
+  readonly descriptor: McpToolInfo;
+  /** T3's own tools never expose MCP apps or app endpoints. */
+  readonly user: boolean;
 }
 
 interface PendingCall {
   readonly id: string;
+  readonly toolCallId?: string;
   cancelled: boolean;
   fiber: Fiber.Fiber<void, OmpMcpError> | undefined;
 }
 
+/** One user MCP tool call's trusted result, kept beside T3 and never sent to the model. */
+export interface OmpMcpToolResult {
+  readonly app?: McpAppReference;
+  readonly result: {
+    readonly content: ReadonlyArray<unknown>;
+    readonly structuredContent?: unknown;
+    readonly _meta?: unknown;
+    readonly isError?: boolean;
+  };
+}
+
 export interface OmpMcp {
   readonly handle: (event: Record<string, unknown>) => Effect.Effect<void>;
+  /** Binds the provider thread an activate created, so first-startup sign-in offers reach it. */
+  readonly bindThread: (providerThreadId: ProviderThreadId) => Effect.Effect<void>;
+  readonly announcePendingSignIns: Effect.Effect<void>;
+  readonly listTools: (server: string) => ReadonlyArray<McpToolInfo>;
+  readonly callAppTool: (
+    server: string,
+    tool: string,
+    args: JsonObject,
+  ) => Effect.Effect<McpToolCallResult, OmpMcpError>;
+  readonly readAppResource: (
+    server: string,
+    uri: string,
+  ) => Effect.Effect<{ readonly contents: ReadonlyArray<unknown> }, OmpMcpError>;
+  /** Removes and returns the trusted result recorded for one host tool call. */
+  readonly takeToolResult: (toolCallId: string) => OmpMcpToolResult | undefined;
+  readonly startSignIn: (
+    server: string,
+  ) => Effect.Effect<{ readonly authorizationUrl: string | null }, OmpMcpError>;
+  readonly completeSignIn: (
+    server: string,
+    callbackUrl: string,
+  ) => Effect.Effect<void, OmpMcpError>;
+  readonly reconnect: (server: string) => Effect.Effect<void, OmpMcpError>;
 }
 
 export interface OmpMcpHost {
   readonly cwd: string;
   readonly environment: NodeJS.ProcessEnv;
+  readonly threadId?: string;
   readonly reportStartup: McpProviderSessions["Service"]["reportStartup"];
+  readonly snapshotMcpApp?: (input: {
+    readonly threadId: ThreadId;
+    readonly server: string;
+    readonly tool: string;
+    readonly resourceUri: string;
+    readonly contents: ReadonlyArray<unknown>;
+  }) => Effect.Effect<McpAppReference | undefined>;
 }
 
 const stringField = (input: unknown, key: string): string | undefined => {
@@ -168,6 +237,15 @@ const dumpToolNames = (state: unknown): ReadonlyArray<string> => {
   return names;
 };
 
+/** Tools whose UI visibility excludes the model stay callable only by their app. */
+const mcpToolVisibleToModel = (tool: McpToolInfo): boolean => {
+  const visibility =
+    Predicate.isObject(tool._meta) && Predicate.isObject(tool._meta["ui"])
+      ? tool._meta["ui"]["visibility"]
+      : undefined;
+  return !Array.isArray(visibility) || visibility.includes("model");
+};
+
 const parseMcpTool = (entry: unknown): McpToolInfo | undefined => {
   if (!Predicate.isObject(entry)) return undefined;
   const name = entry["name"];
@@ -180,6 +258,8 @@ const parseMcpTool = (entry: unknown): McpToolInfo | undefined => {
     ...(typeof description === "string" ? { description } : {}),
     ...(typeof title === "string" ? { title } : {}),
     ...(inputSchema === undefined ? {} : { inputSchema }),
+    ...(entry["_meta"] === undefined ? {} : { _meta: entry["_meta"] }),
+    ...(entry["annotations"] === undefined ? {} : { annotations: entry["annotations"] }),
   };
 };
 
@@ -219,6 +299,11 @@ interface HttpMcpOptions {
   readonly headers: Readonly<Record<string, string>>;
   readonly exposure?: string;
   readonly fetchImplementation: typeof globalThis.fetch;
+  /** The configured user server (not T3's own endpoint): a 401 asks for a sign-in. */
+  readonly userServer?: boolean;
+  /** Agent-owned OAuth access for a user server the MCP gateway does not route. */
+  readonly accessToken?: (refused?: string) => Effect.Effect<string | undefined>;
+  readonly onUnauthorized?: () => Effect.Effect<void>;
 }
 
 const openHttpMcp = Effect.fn("OmpMcp.openHttp")(function* (
@@ -230,6 +315,7 @@ const openHttpMcp = Effect.fn("OmpMcp.openHttp")(function* (
   let nextRequestId = 1;
 
   const headersFor = (
+    token: string | undefined,
     activeSessionId = sessionId,
     activeProtocolVersion = protocolVersion,
   ): Headers => {
@@ -237,6 +323,7 @@ const openHttpMcp = Effect.fn("OmpMcp.openHttp")(function* (
     headers.set("content-type", "application/json");
     headers.set("accept", "application/json, text/event-stream");
     for (const [name, value] of Object.entries(options.headers)) headers.set(name, value);
+    if (token !== undefined) headers.set("authorization", `Bearer ${token}`);
     if (activeSessionId !== undefined) headers.set("mcp-session-id", activeSessionId);
     if (activeProtocolVersion !== undefined) {
       headers.set("mcp-protocol-version", activeProtocolVersion);
@@ -247,26 +334,88 @@ const openHttpMcp = Effect.fn("OmpMcp.openHttp")(function* (
     return headers;
   };
 
+  const currentToken = (refused?: string): Effect.Effect<string | undefined> =>
+    options.accessToken === undefined
+      ? Effect.undefined
+      : options.accessToken(refused).pipe(
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            () => Effect.undefined,
+          ),
+        );
+
   const rememberSession = (response: Response): void => {
     const nextSessionId = response.headers.get("mcp-session-id");
     if (nextSessionId !== null && nextSessionId.length > 0) sessionId = nextSessionId;
   };
 
-  const post = Effect.fnUntraced(function* (
+  const sendOnce = (
     payload: JsonObject,
-  ): Effect.fn.Return<ReadonlyArray<unknown>, OmpMcpError> {
-    const response = yield* Effect.tryPromise({
+    token: string | undefined,
+    error: (cause?: unknown) => OmpMcpError,
+  ) =>
+    Effect.tryPromise({
       try: (signal) =>
         fetchImplementation(endpoint, {
           method: "POST",
-          headers: headersFor(),
+          headers: headersFor(token),
           redirect: "error",
           body: JSON.stringify(payload),
           signal,
         }),
-      catch: () => mcpError("request", `MCP server "${label}" could not be reached.`),
-    });
-    rememberSession(response);
+      catch: () => error(),
+    }).pipe(
+      Effect.tap((response) => {
+        rememberSession(response);
+        return Effect.void;
+      }),
+    );
+
+  const authRequired = Effect.fnUntraced(function* (
+    response: Response,
+    operation: string,
+  ): Effect.fn.Return<never, OmpMcpError> {
+    yield* discardResponseBody(response);
+    if (options.userServer === true) {
+      if (options.onUnauthorized !== undefined) {
+        yield* options.onUnauthorized().pipe(Effect.ignore);
+      }
+      return yield* mcpError(operation, `MCP server "${label}" needs a sign-in.`, undefined, true);
+    }
+    return yield* mcpError(
+      operation,
+      `MCP server "${label}" responded with HTTP ${response.status}.`,
+    );
+  });
+
+  /** Sends one JSON-RPC body, refreshing an agent-owned OAuth token once after a 401. */
+  const postEncoded = Effect.fnUntraced(function* (
+    payload: JsonObject,
+  ): Effect.fn.Return<Response, OmpMcpError> {
+    let token = yield* currentToken();
+    let response = yield* sendOnce(payload, token, () =>
+      mcpError("request", `MCP server "${label}" could not be reached.`),
+    );
+    if (response.status === 401 && options.userServer === true) {
+      if (options.accessToken !== undefined) {
+        const next = yield* currentToken(token);
+        if (next !== undefined && next !== token) {
+          yield* discardResponseBody(response);
+          token = next;
+          response = yield* sendOnce(payload, token, () =>
+            mcpError("request", `MCP server "${label}" could not be reached.`),
+          );
+        }
+      }
+      if (response.status === 401) return yield* authRequired(response, "request");
+    }
+    return response;
+  });
+
+  const post = Effect.fnUntraced(function* (
+    payload: JsonObject,
+  ): Effect.fn.Return<ReadonlyArray<unknown>, OmpMcpError> {
+    const response = yield* postEncoded(payload);
     if (!response.ok) {
       yield* discardResponseBody(response);
       return yield* mcpError(
@@ -287,22 +436,15 @@ const openHttpMcp = Effect.fn("OmpMcp.openHttp")(function* (
     method: string,
     params?: JsonObject,
   ): Effect.fn.Return<void, OmpMcpError> {
-    const response = yield* Effect.tryPromise({
-      try: (signal) =>
-        fetchImplementation(endpoint, {
-          method: "POST",
-          headers: headersFor(),
-          redirect: "error",
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            method,
-            ...(params === undefined ? {} : { params }),
-          }),
-          signal,
-        }),
-      catch: () => mcpError("notify", `MCP server "${label}" could not be reached.`),
-    });
-    rememberSession(response);
+    const token = yield* currentToken();
+    const response = yield* sendOnce(
+      { jsonrpc: "2.0", method, ...(params === undefined ? {} : { params }) },
+      token,
+      () => mcpError("notify", `MCP server "${label}" could not be reached.`),
+    );
+    if (response.status === 401 && options.userServer === true) {
+      return yield* authRequired(response, "notify");
+    }
     if (!response.ok) {
       yield* discardResponseBody(response);
       return yield* mcpError(
@@ -351,22 +493,21 @@ const openHttpMcp = Effect.fn("OmpMcp.openHttp")(function* (
     return result;
   });
 
-  yield* Effect.addFinalizer(() => {
-    const activeSessionId = sessionId;
-    if (activeSessionId === undefined) return Effect.void;
-    const headers = headersFor(activeSessionId, protocolVersion);
-    sessionId = undefined;
-    protocolVersion = undefined;
-    return Effect.tryPromise({
-      try: (signal) =>
-        fetchImplementation(endpoint, { method: "DELETE", redirect: "error", headers, signal }),
-      catch: () => mcpError("close", `MCP server "${label}" could not be reached.`),
-    }).pipe(
-      Effect.flatMap(discardResponseBody),
-      Effect.timeout(CANCEL_NOTIFICATION_TIMEOUT),
-      Effect.ignore,
-    );
-  });
+  yield* Effect.addFinalizer(() =>
+    Effect.gen(function* () {
+      const activeSessionId = sessionId;
+      if (activeSessionId === undefined) return;
+      const token = yield* currentToken().pipe(Effect.orElseSucceed(() => undefined));
+      const headers = headersFor(token, activeSessionId, protocolVersion);
+      sessionId = undefined;
+      protocolVersion = undefined;
+      yield* Effect.tryPromise({
+        try: (signal) =>
+          fetchImplementation(endpoint, { method: "DELETE", redirect: "error", headers, signal }),
+        catch: () => mcpError("close", `MCP server "${label}" could not be reached.`),
+      }).pipe(Effect.flatMap(discardResponseBody), Effect.ignore);
+    }).pipe(Effect.timeout(CANCEL_NOTIFICATION_TIMEOUT), Effect.ignore),
+  );
 
   yield* request("initialize", {
     protocolVersion: MCP_PROTOCOL_VERSION,
@@ -389,8 +530,18 @@ const openHttpMcp = Effect.fn("OmpMcp.openHttp")(function* (
     }
     return result;
   });
+  const readResource = Effect.fnUntraced(function* (uri: string) {
+    const result = yield* request("resources/read", { uri });
+    if (!Predicate.isObject(result) || !Array.isArray(result["contents"])) {
+      return yield* mcpError(
+        "resources/read",
+        `MCP server "${label}" returned an invalid resources/read result.`,
+      );
+    }
+    return { contents: result["contents"] };
+  });
 
-  return { label, tools, callTool };
+  return { label, tools, callTool, readResource };
 });
 
 interface StdioRequestWaiter {
@@ -684,8 +835,18 @@ const openStdioMcp = Effect.fn("OmpMcp.openStdio")(function* (
     }
     return result;
   });
+  const readResource = Effect.fnUntraced(function* (uri: string) {
+    const result = yield* request("resources/read", { uri });
+    if (!Predicate.isObject(result) || !Array.isArray(result["contents"])) {
+      return yield* mcpError(
+        "resources/read",
+        `MCP server "${label}" returned an invalid resources/read result.`,
+      );
+    }
+    return { contents: result["contents"] };
+  });
 
-  return { label, tools, callTool };
+  return { label, tools, callTool, readResource };
 });
 
 const normalizeInputSchema = (inputSchema: unknown): JsonObject => {
@@ -809,16 +970,7 @@ const convertMcpResult = (
       if (block !== undefined) content.push(block);
     }
   }
-  const structured = result["structuredContent"];
-  if (structured !== undefined && structured !== null) {
-    const rendered = safeJson(structured);
-    if (
-      rendered !== undefined &&
-      !content.some((block) => block.type === "text" && block.text.includes(rendered))
-    ) {
-      content.push({ type: "text", text: rendered });
-    }
-  }
+  // `structuredContent` and `_meta` stay beside T3 for apps; they never become model text.
   const isError = result["isError"] === true;
   if (isError && content.length === 0)
     content.push({ type: "text", text: "MCP tool returned an error." });
@@ -848,38 +1000,153 @@ export const makeOmpMcp = Effect.fn("OmpMcp.make")(function* (
   host: OmpMcpHost,
 ): Effect.fn.Return<OmpMcp, OmpMcpError, Scope.Scope> {
   if (config === undefined) {
+    const notConfigured = (operation: string) =>
+      mcpError(operation, "MCP is not configured for this session.");
     return {
       handle: Effect.fnUntraced(function* (
         _event: Record<string, unknown>,
       ): Effect.fn.Return<void> {}),
+      bindThread: () => Effect.void,
+      announcePendingSignIns: Effect.void,
+      listTools: () => [],
+      callAppTool: (_server, _tool, _args) => Effect.fail(notConfigured("apps")),
+      readAppResource: (_server, _uri) => Effect.fail(notConfigured("apps")),
+      takeToolResult: () => undefined,
+      startSignIn: () => Effect.fail(notConfigured("signin")),
+      completeSignIn: () => Effect.fail(notConfigured("signin")),
+      reconnect: () => Effect.fail(notConfigured("reconnect")),
     };
   }
 
   const scope = yield* Effect.scope;
   const fetchImplementation = yield* FetchHttpClient.Fetch;
   const platform = yield* HostProcess.Platform;
+  const reconnectLock = yield* Semaphore.make(1);
 
-  const connectUserServer = (
-    server: ResolvedMcpServer,
-  ): Effect.Effect<McpConnection, OmpMcpError, Scope.Scope> =>
-    server.transport.type === "http"
-      ? openHttpMcp({
-          label: server.name,
-          endpoint: server.transport.url,
-          headers: mcpServerVariableRecord(server.transport.headers),
-          fetchImplementation,
-        })
-      : openStdioMcp({
-          label: server.name,
-          transport: server.transport,
-          cwd: host.cwd,
-          environment: host.environment,
-          platform,
-          threadId: config.threadId,
-        });
+  interface UserServerState {
+    readonly server: ResolvedMcpServer;
+    scope: Scope.Closeable | undefined;
+    connection: McpConnection | undefined;
+    authRequired: boolean;
+  }
+  const userStates: Array<UserServerState> = (config.tools?.servers ?? []).map((server) => ({
+    server,
+    scope: undefined,
+    connection: undefined,
+    authRequired: false,
+  }));
+  const stateByName = (server: string): UserServerState | undefined =>
+    userStates.find((state) => state.server.name === server);
 
-  const userServers = config.tools?.servers ?? [];
-  const [t3Connection, userConnections] = yield* Effect.all(
+  let providerThreadId: ProviderThreadId | undefined;
+  let boundSignInReported: ProviderThreadId | undefined;
+  let runningThread: ProviderThreadId | undefined;
+  const toolResults = new Map<string, OmpMcpToolResult>();
+  const recordToolResult = (toolCallId: string, result: OmpMcpToolResult) => {
+    toolResults.delete(toolCallId);
+    toolResults.set(toolCallId, result);
+    while (toolResults.size > MAX_KEPT_TOOL_RESULTS) {
+      const oldest = toolResults.keys().next().value;
+      if (oldest === undefined) break;
+      toolResults.delete(oldest);
+    }
+  };
+
+  const reportStartup = (server: string, failure: Parameters<OmpMcpHost["reportStartup"]>[3]) =>
+    host.reportStartup(config.threadId, config.providerInstanceId, server, failure);
+  const signInFailure = () => ({
+    canDisable: true,
+    ...(providerThreadId === undefined
+      ? {}
+      : { signIn: { threadId: config.threadId, providerThreadId } }),
+  });
+  const reportAuthRequired = Effect.fn("OmpMcp.reportAuthRequired")(function* (
+    state: UserServerState,
+  ) {
+    const newlyRequired = !state.authRequired;
+    state.authRequired = true;
+    yield* reportStartup(state.server.name, signInFailure());
+    if (newlyRequired && runningThread !== undefined && runningThread === providerThreadId) {
+      yield* (config.announceMcpSignIn?.(state.server.name) ?? Effect.void).pipe(Effect.ignore);
+    }
+  });
+
+  const openUserServer = Effect.fn("OmpMcp.openUserServer")(function* (state: UserServerState) {
+    const server = state.server;
+    const child = yield* Scope.fork(scope);
+    return yield* (
+      server.transport.type === "http"
+        ? openHttpMcp({
+            label: server.name,
+            endpoint: server.transport.url,
+            headers: mcpServerVariableRecord(server.transport.headers),
+            fetchImplementation,
+            userServer: true,
+            // A gateway-routed server never receives T3's upstream token here: the gateway
+            // injects it on the last hop, and the request carries only the session bearer.
+            ...(config.mcpOAuth === undefined ||
+            server.transport.url.startsWith(`${config.endpoint}/up/`)
+              ? {}
+              : {
+                  accessToken: (refused?: string) => config.mcpOAuth!.accessToken(server, refused),
+                }),
+            onUnauthorized: () => reportAuthRequired(state),
+          })
+        : openStdioMcp({
+            label: server.name,
+            transport: server.transport,
+            cwd: host.cwd,
+            environment: host.environment,
+            platform,
+            threadId: config.threadId,
+          })
+    ).pipe(
+      Effect.provideService(Scope.Scope, child),
+      Effect.map((connection) => ({ connection, scope: child })),
+      Effect.onError(() => Scope.close(child, Exit.void).pipe(Effect.ignore)),
+    );
+  });
+
+  const connectUserState = Effect.fnUntraced(function* (
+    state: UserServerState,
+  ): Effect.fn.Return<void, OmpMcpError> {
+    const outcome = yield* openUserServer(state).pipe(
+      Effect.timeoutOrElse({
+        duration: MCP_STARTUP_TIMEOUT,
+        orElse: () =>
+          mcpError("startup", `MCP server "${state.server.name}" did not respond in time.`),
+      }),
+      Effect.matchCauseEffect({
+        onSuccess: (opened) => Effect.succeed({ ok: true as const, opened }),
+        onFailure: (cause) => {
+          if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause);
+          const failure = Cause.squash(cause);
+          return Effect.succeed({
+            ok: false as const,
+            failure: isOmpMcpError(failure)
+              ? failure
+              : mcpError("startup", `MCP server "${state.server.name}" could not start.`),
+          });
+        },
+      }),
+    );
+    if (outcome.ok) {
+      state.connection = outcome.opened.connection;
+      state.scope = outcome.opened.scope;
+      state.authRequired = false;
+      yield* reportStartup(state.server.name, null);
+      return;
+    }
+    if (outcome.failure.signInRequired === true) {
+      if (!state.authRequired) yield* reportAuthRequired(state);
+    } else {
+      state.authRequired = false;
+      yield* reportStartup(state.server.name, { canDisable: true });
+    }
+    return yield* outcome.failure;
+  });
+
+  const [t3Connection] = yield* Effect.all(
     [
       scopedConnect(
         scope,
@@ -896,41 +1163,39 @@ export const makeOmpMcp = Effect.fn("OmpMcp.make")(function* (
           }),
         ),
       ),
-      Effect.forEach(
-        userServers,
-        (server) =>
-          scopedConnect(
-            scope,
-            connectUserServer(server).pipe(Effect.timeout(MCP_STARTUP_TIMEOUT)),
-          ).pipe(
-            Effect.tap(() =>
-              host.reportStartup(config.threadId, config.providerInstanceId, server.name, null),
-            ),
-            Effect.tapError(() =>
-              host.reportStartup(config.threadId, config.providerInstanceId, server.name, {
-                canDisable: true,
-              }),
-            ),
-            Effect.option,
-          ),
-        { concurrency: "unbounded" },
-      ),
+      Effect.forEach(userStates, (state) => connectUserState(state).pipe(Effect.ignore), {
+        concurrency: "unbounded",
+      }),
     ],
     { concurrency: "unbounded" },
   );
 
-  const userConnectionsActive = userConnections.flatMap((connection) =>
-    Option.isSome(connection) ? [connection.value] : [],
-  );
-
+  let registrations = new Map<string, RegisteredTool>();
   const scanHostTools = (reservedNames: ReadonlySet<string>) => {
     const usedNames = new Set<string>(reservedNames);
     const plannedRegistrations = new Map<string, RegisteredTool>();
     const definitions: Array<HostToolDefinition> = [];
+    const previousNames = new Map(
+      [...registrations].map(([hostName, registration]) => [
+        `${registration.connection.label}\u0000${registration.mcpName}`,
+        hostName,
+      ]),
+    );
+    const chooseName = (key: string, base: string) => {
+      const existing = previousNames.get(key);
+      const name =
+        existing !== undefined && !usedNames.has(existing)
+          ? existing
+          : allocateHostToolName(base, usedNames);
+      usedNames.add(name);
+      return name;
+    };
 
     for (const tool of t3Connection.tools) {
-      const hostName = allocateHostToolName(hostToolBaseName(tool.name), usedNames);
-      usedNames.add(hostName);
+      const hostName = chooseName(
+        `${T3_MCP_SERVER_NAME}\u0000${tool.name}`,
+        hostToolBaseName(tool.name),
+      );
       const label = resolveT3McpToolDefinition(tool.name)?.displayName ?? tool.name;
       definitions.push({
         name: hostName,
@@ -939,16 +1204,24 @@ export const makeOmpMcp = Effect.fn("OmpMcp.make")(function* (
         parameters: normalizeInputSchema(tool.inputSchema),
         loadMode: "essential",
       });
-      plannedRegistrations.set(hostName, { connection: t3Connection, mcpName: tool.name });
+      plannedRegistrations.set(hostName, {
+        connection: t3Connection,
+        mcpName: tool.name,
+        descriptor: tool,
+        user: false,
+      });
     }
 
-    for (const connection of userConnectionsActive) {
+    for (const state of userStates) {
+      const connection = state.connection;
+      if (connection === undefined) continue;
       for (const tool of connection.tools) {
-        const hostName = allocateHostToolName(
+        // Tools hidden from the model stay beside T3 for their app; they never reach OMP.
+        if (!mcpToolVisibleToModel(tool)) continue;
+        const hostName = chooseName(
+          `${connection.label}\u0000${tool.name}`,
           `mcp_${sanitizeToolNamePart(connection.label, "server")}__${sanitizeToolNamePart(tool.name, "tool")}`,
-          usedNames,
         );
-        usedNames.add(hostName);
         const presentation = mcpToolPresentation({
           serverName: connection.label,
           toolName: tool.name,
@@ -963,7 +1236,12 @@ export const makeOmpMcp = Effect.fn("OmpMcp.make")(function* (
           description: toolDescription(tool, label),
           parameters: normalizeInputSchema(tool.inputSchema),
         });
-        plannedRegistrations.set(hostName, { connection, mcpName: tool.name });
+        plannedRegistrations.set(hostName, {
+          connection,
+          mcpName: tool.name,
+          descriptor: tool,
+          user: true,
+        });
       }
     }
 
@@ -978,54 +1256,162 @@ export const makeOmpMcp = Effect.fn("OmpMcp.make")(function* (
   });
 
   const reservedNames = new Set<string>();
-  let registrations = new Map<string, RegisteredTool>();
-  let registrationFailure: OmpMcpError | undefined;
-  let registered = false;
-  for (let attempt = 0; attempt < MAX_HOST_TOOL_REGISTRATION_ATTEMPTS; attempt += 1) {
-    const planned = scanHostTools(reservedNames);
-    const outcome = yield* rpc.request({ type: "set_host_tools", tools: planned.definitions }).pipe(
-      Effect.mapError((cause) =>
-        mcpError("set_host_tools", "OMP rejected host tool registration.", cause),
-      ),
-      Effect.matchCauseEffect({
-        onSuccess: () => Effect.succeed({ ok: true as const }),
-        onFailure: (cause) => {
-          if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause);
-          return Effect.succeed({ ok: false as const, failure: Cause.squash(cause) });
-        },
-      }),
-    );
-    if (outcome.ok) {
-      registrations = planned.registrations;
-      registered = true;
-      break;
-    }
-    registrationFailure = isOmpMcpError(outcome.failure)
-      ? outcome.failure
-      : mcpError("set_host_tools", "OMP rejected host tool registration.", outcome.failure);
-    const failureText = hostToolFailureText(outcome.failure);
-    const conflicts =
-      HOST_TOOL_CONFLICT_PATTERNS.some((pattern) => pattern.test(failureText)) ||
-      failureText.includes("RPC host tool names must be unique");
-    if (!conflicts) break;
-    let learned = false;
-    const reservedFromFailure = [
-      ...hostToolConflictNames(failureText),
-      ...(yield* readBuiltinToolNames()),
-    ];
-    for (const name of reservedFromFailure) {
-      if (!reservedNames.has(name)) {
-        reservedNames.add(name);
-        learned = true;
+  const applyHostTools = Effect.fnUntraced(function* (): Effect.fn.Return<void, OmpMcpError> {
+    let registrationFailure: OmpMcpError | undefined;
+    for (let attempt = 0; attempt < MAX_HOST_TOOL_REGISTRATION_ATTEMPTS; attempt += 1) {
+      const planned = scanHostTools(reservedNames);
+      const outcome = yield* rpc
+        .request({ type: "set_host_tools", tools: planned.definitions })
+        .pipe(
+          Effect.mapError((cause) =>
+            mcpError("set_host_tools", "OMP rejected host tool registration.", cause),
+          ),
+          Effect.matchCauseEffect({
+            onSuccess: () => Effect.succeed({ ok: true as const }),
+            onFailure: (cause) => {
+              if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause);
+              return Effect.succeed({ ok: false as const, failure: Cause.squash(cause) });
+            },
+          }),
+        );
+      if (outcome.ok) {
+        registrations = planned.registrations;
+        return;
       }
+      registrationFailure = isOmpMcpError(outcome.failure)
+        ? outcome.failure
+        : mcpError("set_host_tools", "OMP rejected host tool registration.", outcome.failure);
+      const failureText = hostToolFailureText(outcome.failure);
+      const conflicts =
+        HOST_TOOL_CONFLICT_PATTERNS.some((pattern) => pattern.test(failureText)) ||
+        failureText.includes("RPC host tool names must be unique");
+      if (!conflicts) break;
+      let learned = false;
+      const reservedFromFailure = [
+        ...hostToolConflictNames(failureText),
+        ...(yield* readBuiltinToolNames()),
+      ];
+      for (const name of reservedFromFailure) {
+        if (!reservedNames.has(name)) {
+          reservedNames.add(name);
+          learned = true;
+        }
+      }
+      if (!learned) break;
     }
-    if (!learned) break;
-  }
-  if (!registered) {
     return yield* (
       registrationFailure ?? mcpError("set_host_tools", "OMP rejected host tool registration.")
     );
-  }
+  });
+  yield* applyHostTools();
+
+  const reportToolRegistrationFailed = Effect.fn("OmpMcp.reportToolRegistrationFailed")(function* (
+    state: UserServerState,
+  ) {
+    const failedScope = state.scope;
+    state.scope = undefined;
+    state.connection = undefined;
+    if (failedScope !== undefined) {
+      yield* Scope.close(failedScope, Exit.void).pipe(Effect.ignore);
+    }
+    yield* reportStartup(state.server.name, { canDisable: true });
+  });
+
+  const reconnectUserState = Effect.fnUntraced(function* (
+    state: UserServerState,
+  ): Effect.fn.Return<void, OmpMcpError> {
+    const previousScope = state.scope;
+    const previousConnection = state.connection;
+    state.scope = undefined;
+    state.connection = undefined;
+    if (previousConnection) {
+      for (const [name, registration] of registrations) {
+        if (registration.connection === previousConnection) registrations.delete(name);
+      }
+    }
+    if (previousScope !== undefined) {
+      yield* Scope.close(previousScope, Exit.void).pipe(Effect.ignore);
+    }
+    yield* connectUserState(state).pipe(
+      Effect.onError(() =>
+        previousConnection ? applyHostTools().pipe(Effect.ignore) : Effect.void,
+      ),
+    );
+    const applied = yield* applyHostTools().pipe(Effect.result);
+    if (applied._tag === "Failure") {
+      yield* reportToolRegistrationFailed(state);
+      return yield* applied.failure;
+    }
+  });
+
+  const startSignIn = Effect.fn("OmpMcp.startSignIn")(function* (server: string) {
+    const state = stateByName(server);
+    if (state === undefined) {
+      return yield* mcpError("signin", `MCP server "${server}" is not configured here.`);
+    }
+    if (state.connection !== undefined && !state.authRequired) {
+      return { authorizationUrl: null };
+    }
+    if (config.mcpOAuth === undefined) {
+      return yield* mcpError("signin", `This session does not offer a sign-in for "${server}".`);
+    }
+    const started = yield* config.mcpOAuth
+      .start(state.server)
+      .pipe(Effect.mapError((error) => mcpError("signin", error.detail)));
+    return { authorizationUrl: started.authorizationUrl };
+  });
+
+  const completeSignIn = Effect.fn("OmpMcp.completeSignIn")(function* (
+    server: string,
+    callbackUrl: string,
+  ) {
+    const state = stateByName(server);
+    if (state === undefined) {
+      return yield* mcpError("signin", `MCP server "${server}" is not configured here.`);
+    }
+    if (config.mcpOAuth === undefined) {
+      return yield* mcpError("signin", `This session does not offer a sign-in for "${server}".`);
+    }
+    yield* config.mcpOAuth
+      .complete(state.server, callbackUrl)
+      .pipe(Effect.mapError((error) => mcpError("signin", error.detail)));
+    yield* reconnectLock
+      .withPermits(1)(reconnectUserState(state))
+      .pipe(
+        Effect.mapError((error) =>
+          mcpError("signin", error.detail ?? `MCP server "${server}" could not reconnect.`),
+        ),
+      );
+  });
+
+  const reconnect = Effect.fn("OmpMcp.reconnect")(function* (server: string) {
+    const state = stateByName(server);
+    if (state === undefined) {
+      return yield* mcpError("reconnect", `MCP server "${server}" is not configured here.`);
+    }
+    yield* reconnectLock.withPermits(1)(reconnectUserState(state));
+  });
+
+  const bindThread = Effect.fnUntraced(function* (boundThreadId: ProviderThreadId) {
+    providerThreadId = boundThreadId;
+    if (boundSignInReported === boundThreadId) return;
+    boundSignInReported = boundThreadId;
+    for (const state of userStates) {
+      if (!state.authRequired) continue;
+      yield* reportStartup(state.server.name, signInFailure());
+    }
+  });
+
+  // The starting run has no providerThreadId yet. Publish its cards on the
+  // first prompt, once the server has persisted the bound thread.
+  const announcePendingSignIns = Effect.gen(function* () {
+    if (!providerThreadId || runningThread === providerThreadId) return;
+    runningThread = providerThreadId;
+    for (const state of userStates) {
+      if (state.authRequired)
+        yield* (config.announceMcpSignIn?.(state.server.name) ?? Effect.void).pipe(Effect.ignore);
+    }
+  });
 
   const pendingCalls = new Map<string, PendingCall>();
 
@@ -1064,12 +1450,58 @@ export const makeOmpMcp = Effect.fn("OmpMcp.make")(function* (
       }),
     );
     if (call.cancelled || pendingCalls.get(call.id) !== call) return;
-    pendingCalls.delete(call.id);
     if (!outcome.ok) {
+      pendingCalls.delete(call.id);
       yield* sendHostToolResult(call.id, errorHostToolResult(outcome.message), true);
       return;
     }
     const converted = convertMcpResult(outcome.value);
+    // Only T3's own tool descriptor decides which UI an app call belongs to; result metadata
+    // from the upstream server cannot bind or replace a tool's app.
+    const resourceUri = registration.user
+      ? mcpAppToolResourceUri(registration.descriptor._meta)
+      : undefined;
+    const app =
+      call.toolCallId === undefined ||
+      resourceUri === undefined ||
+      host.snapshotMcpApp === undefined
+        ? undefined
+        : yield* registration.connection.readResource(resourceUri).pipe(
+            Effect.timeoutOption("10 seconds"),
+            Effect.flatMap((value) =>
+              Option.match(value, {
+                onNone: () => Effect.undefined,
+                onSome: (contents) =>
+                  host.snapshotMcpApp!({
+                    threadId: config.threadId,
+                    server: registration.connection.label,
+                    tool: registration.mcpName,
+                    resourceUri,
+                    contents: contents.contents,
+                  }).pipe(Effect.timeoutOption("10 seconds"), Effect.map(Option.getOrUndefined)),
+              }),
+            ),
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              () => Effect.undefined,
+            ),
+          );
+    if (call.cancelled || pendingCalls.get(call.id) !== call) return;
+    if (registration.user && call.toolCallId !== undefined) {
+      const rawContent = Array.isArray(outcome.value["content"]) ? outcome.value["content"] : [];
+      recordToolResult(call.toolCallId, {
+        ...(app === undefined ? {} : { app }),
+        result: {
+          content: rawContent,
+          ...(outcome.value["structuredContent"] === undefined
+            ? {}
+            : { structuredContent: outcome.value["structuredContent"] }),
+          ...(outcome.value["_meta"] === undefined ? {} : { _meta: outcome.value["_meta"] }),
+          ...(converted.isError ? { isError: true } : {}),
+        },
+      });
+    }
+    pendingCalls.delete(call.id);
     yield* sendHostToolResult(call.id, converted.result, converted.isError);
   });
 
@@ -1090,9 +1522,22 @@ export const makeOmpMcp = Effect.fn("OmpMcp.make")(function* (
     }
     const rawArguments = event["arguments"];
     const args = Predicate.isObject(rawArguments) ? rawArguments : {};
-    const call: PendingCall = { id, cancelled: false, fiber: undefined };
+    const toolCallId = stringField(event, "toolCallId");
+    const call: PendingCall = {
+      id,
+      ...(toolCallId === undefined ? {} : { toolCallId }),
+      cancelled: false,
+      fiber: undefined,
+    };
     pendingCalls.set(id, call);
-    const fiber = yield* runToolCall(call, registration, args).pipe(Effect.forkIn(scope));
+    const fiber = yield* runToolCall(call, registration, args).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (pendingCalls.get(id) === call) pendingCalls.delete(id);
+        }),
+      ),
+      Effect.forkIn(scope),
+    );
     call.fiber = fiber;
     if (call.cancelled) {
       yield* Fiber.interrupt(fiber).pipe(Effect.forkIn(scope), Effect.asVoid);
@@ -1121,5 +1566,63 @@ export const makeOmpMcp = Effect.fn("OmpMcp.make")(function* (
     if (type === "host_tool_cancel") return yield* handleToolCancel(event);
   });
 
-  return { handle: handleTool };
+  const findUserConnection = (server: string): McpConnection | undefined =>
+    server === T3_MCP_SERVER_NAME ? undefined : stateByName(server)?.connection;
+
+  const callAppTool = Effect.fn("OmpMcp.callAppTool")(function* (
+    server: string,
+    tool: string,
+    args: JsonObject,
+  ) {
+    const connection = findUserConnection(server);
+    if (connection === undefined) {
+      return yield* mcpError("apps", `MCP server "${server}" is not available to apps.`);
+    }
+    const descriptor = connection.tools.find((candidate) => candidate.name === tool);
+    if (descriptor === undefined) {
+      return yield* mcpError("apps", `MCP tool "${server}/${tool}" is not available.`);
+    }
+    if (!mcpAppToolCallableByApp(descriptor._meta)) {
+      return yield* mcpError("apps", `MCP tool "${server}/${tool}" is hidden from apps.`);
+    }
+    return yield* connection.callTool(tool, args).pipe(
+      Effect.timeoutOrElse({
+        duration: MCP_APP_TOOL_TIMEOUT,
+        orElse: () => Effect.fail(mcpError("apps", `MCP tool "${server}/${tool}" timed out.`)),
+      }),
+    );
+  });
+
+  const readAppResource = Effect.fn("OmpMcp.readAppResource")(function* (
+    server: string,
+    uri: string,
+  ) {
+    const connection = findUserConnection(server);
+    if (connection === undefined) {
+      return yield* mcpError("apps", `MCP server "${server}" is not available to apps.`);
+    }
+    return yield* connection.readResource(uri).pipe(
+      Effect.timeoutOrElse({
+        duration: MCP_APP_RESOURCE_TIMEOUT,
+        orElse: () => Effect.fail(mcpError("apps", `MCP resource from "${server}" timed out.`)),
+      }),
+    );
+  });
+
+  return {
+    handle: handleTool,
+    bindThread,
+    announcePendingSignIns,
+    listTools: (server) => findUserConnection(server)?.tools ?? [],
+    callAppTool,
+    readAppResource,
+    takeToolResult: (toolCallId) => {
+      const result = toolResults.get(toolCallId);
+      toolResults.delete(toolCallId);
+      return result;
+    },
+    startSignIn,
+    completeSignIn,
+    reconnect,
+  };
 });

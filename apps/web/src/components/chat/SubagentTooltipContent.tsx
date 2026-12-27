@@ -8,6 +8,7 @@ import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   resolveSubagentMetadata,
+  subagentCardDetail,
   subagentCardPreview,
 } from "@t3tools/client-runtime/state/subagent-display";
 import { formatSelectedEffort } from "@t3tools/client-runtime/state/thread-execution";
@@ -47,6 +48,8 @@ export function SubagentTooltipContent(props: {
   parentProject?: Pick<OrchestrationProjectShell, "workspaceRoot"> | undefined;
   childProject?: Pick<OrchestrationProjectShell, "id" | "title" | "workspaceRoot"> | undefined;
   status: OrchestrationV2TurnItemStatus;
+  agentRole?: string | undefined;
+  prompt?: string | undefined;
   result?: string | null | undefined;
   progress?: string | null | undefined;
 }) {
@@ -71,6 +74,10 @@ export function SubagentTooltipContent(props: {
     props.childProject !== undefined &&
     props.childProject.id !== props.parentThread.projectId;
   const preview = subagentCardPreview(props);
+  const role = props.agentRole?.trim() || null;
+  const assignment = role ? subagentCardDetail(props.prompt?.slice(0, 500)) : null;
+  const showAssignment =
+    assignment !== null && assignment !== props.title && assignment !== preview;
   const providerModel = props.provider?.models.find((candidate) => candidate.slug === modelSlug);
   const childModel = props.provider
     ? (resolveSelectableModel(
@@ -157,6 +164,14 @@ export function SubagentTooltipContent(props: {
           <span className="min-w-0 truncate">
             {showInstanceBadge ? `${modelLabel} · ${entry.displayName}` : modelLabel}
           </span>
+          {role && role !== props.title ? (
+            <span
+              dir="auto"
+              className="max-w-1/3 shrink-0 truncate rounded bg-muted px-1 text-2xs text-muted-foreground"
+            >
+              {role}
+            </span>
+          ) : null}
           {effort || speed?.speedIcon ? (
             <span className="inline-flex shrink-0 items-center gap-1">
               {effort ? " · " : null}
@@ -213,6 +228,11 @@ export function SubagentTooltipContent(props: {
           </div>
         );
       })}
+      {showAssignment ? (
+        <div dir="auto" className="line-clamp-3 min-w-0 break-words text-foreground/80">
+          {assignment}
+        </div>
+      ) : null}
       {preview ? (
         <div className="flex min-w-0 items-center gap-2">
           <TerminalIcon aria-hidden className="size-3 shrink-0" />

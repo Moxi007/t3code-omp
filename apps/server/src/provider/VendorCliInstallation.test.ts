@@ -18,6 +18,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as VendorCliInstallation from "./VendorCliInstallation.ts";
+import { hasVendorReceipt } from "@t3tools/provider-core/server/vendorInstallReceipt";
 
 const testLayer = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
 
@@ -86,6 +87,41 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("VendorCliInsta
         installedVersion: "2.1.400",
       });
       assert.includeMembers(phases, ["downloading", "verifying", "succeeded"]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live(
+    "allows standalone updates only for the OMP executable installed by the vendor script",
+    () =>
+      Effect.gen(function* () {
+        const { fs, home, service, env, finished } = yield* makeHarness(
+          `mkdir -p "$HOME/.local/bin"\ncat > "$HOME/.local/bin/omp" <<'EOF'\n#!/bin/sh\necho 'omp 19.8.14'\nEOF\nchmod +x "$HOME/.local/bin/omp"\n`,
+        );
+        const target = `${home}/.local/bin/omp`;
+        const started = yield* service.start({ driver: "ohMyPi", env, existingTargetPath: target });
+        assert.equal((yield* finished("ohMyPi", started.operationId)).phase, "succeeded");
+        assert.isTrue(yield* hasVendorReceipt(fs, target));
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("refuses to overwrite an existing unmanaged install target", () =>
+    Effect.gen(function* () {
+      const { fs, home, service, env, finished } = yield* makeHarness(
+        `touch "$T3_TEST_HOME/script-ran"\n`,
+      );
+      yield* fs.makeDirectory(`${home}/.local/bin`, { recursive: true });
+      const target = `${home}/.local/bin/omp`;
+      yield* fs.writeFileString(target, "custom build");
+      const started = yield* service.start({
+        driver: "ohMyPi",
+        env,
+        existingTargetPath: target,
+      });
+      const done = yield* finished("ohMyPi", started.operationId);
+      assert.strictEqual(done.phase, "failed");
+      assert.include(done.message ?? "", "already exists");
+      assert.isFalse(yield* fs.exists(`${home}/script-ran`));
+      assert.strictEqual(yield* fs.readFileString(target), "custom build");
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 

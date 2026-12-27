@@ -19,6 +19,8 @@ import { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   type OrchestrationV2HistoricalMessage,
+  type OrchestrationV2OmpComposerRequest,
+  type OrchestrationV2OmpComposerResult,
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
   OrchestrationV2ExecutionNode,
@@ -1146,6 +1148,10 @@ export interface ProviderAdapterSessionRuntime {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly reason?: string;
   }) => Effect.Effect<{ readonly feedbackId: string }, ProviderAdapterError>;
+  /** Transient requests against an already attached OMP session. Drafts never enter the event log. */
+  readonly ompComposer?: (
+    input: OrchestrationV2OmpComposerRequest,
+  ) => Effect.Effect<OrchestrationV2OmpComposerResult, ProviderAdapterError>;
   /** Absent means non-interactive apps with plain tool rows. */
   readonly mcpApps?: ProviderAdapterMcpApps;
   /** Absent when the agent has no way to sign an MCP server in. */

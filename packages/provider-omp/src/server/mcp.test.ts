@@ -1,10 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ProviderThreadId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcpSession";
 import { AgentScope, type AgentScopeShape } from "@t3tools/shared/AgentScope";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
@@ -34,6 +35,7 @@ const makeHost = (
   options: {
     readonly cwd?: string;
     readonly environment?: NodeJS.ProcessEnv;
+    readonly snapshotMcpApp?: OmpMcpHost["snapshotMcpApp"];
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -43,11 +45,15 @@ const makeHost = (
       environment: options.environment ?? { ...process.env },
       reportStartup: (threadId, instanceId, name, failure) =>
         Queue.offer(reports, { threadId, instanceId, name, failure }).pipe(Effect.asVoid),
+      ...(options.snapshotMcpApp === undefined ? {} : { snapshotMcpApp: options.snapshotMcpApp }),
     };
     return { host, reports };
   });
 
-const configOf = (servers: McpProviderSessionConfig["tools"]): McpProviderSessionConfig => ({
+const configOf = (
+  servers: McpProviderSessionConfig["tools"],
+  extra: Partial<McpProviderSessionConfig> = {},
+): McpProviderSessionConfig => ({
   environmentId: EnvironmentId.make("environment-mcp-test"),
   threadId: THREAD_ID,
   providerSessionId: "session-mcp-test",
@@ -56,6 +62,7 @@ const configOf = (servers: McpProviderSessionConfig["tools"]): McpProviderSessio
   authorizationHeader: T3_BEARER,
   browserToolsAvailable: true,
   ...(servers === undefined ? {} : { tools: servers }),
+  ...extra,
 });
 
 const parseBody = (init?: RequestInit): Frame | undefined => {
@@ -175,7 +182,14 @@ describe("makeOmpMcp", () => {
                   jsonrpc: "2.0",
                   id: body?.["id"],
                   result: {
-                    content: [],
+                    content: [
+                      {
+                        type: "text",
+                        text: JSON.stringify({
+                          tools: [{ name: "preview_open", description: "Open preview" }],
+                        }),
+                      },
+                    ],
                     structuredContent: {
                       tools: [{ name: "preview_open", description: "Open preview" }],
                     },
@@ -877,5 +891,652 @@ rl.on("close", () => process.exit(0));
       ).pipe(Effect.flip);
       expect(error.message).toContain("t3-code");
     }),
+  );
+
+  it.effect("signs a user server in after its first HTTP 401 and reconnects with the token", () =>
+    withScope((scope) =>
+      Effect.gen(function* () {
+        let currentToken: string | undefined;
+        let expireNext = false;
+        let refreshes = 0;
+        const acceptedToken = "oauth-access-token";
+        const completed: Array<string> = [];
+        const announcements: Array<string> = [];
+        const oauth: NonNullable<McpProviderSessionConfig["mcpOAuth"]> = {
+          start: () => Effect.succeed({ authorizationUrl: "https://auth.example/authorize" }),
+          complete: (_server, callbackUrl) =>
+            Effect.sync(() => {
+              completed.push(callbackUrl);
+              currentToken = acceptedToken;
+            }),
+          accessToken: (_server, refused) =>
+            Effect.sync(() => {
+              if (currentToken !== undefined && currentToken === refused) {
+                refreshes += 1;
+                currentToken = "oauth-refreshed";
+              }
+              return currentToken;
+            }),
+          holdsToken: () => Effect.sync(() => currentToken !== undefined),
+        };
+        const fetchImplementation: typeof globalThis.fetch = async (input, init) => {
+          const url = endpointOf(input);
+          const body = parseBody(init);
+          const method = body?.["method"];
+          if (url === T3_ENDPOINT) {
+            if (method === "initialize") {
+              return jsonRpcResult(body?.["id"], {
+                protocolVersion: "2025-06-18",
+                capabilities: {},
+              });
+            }
+            if (method === "notifications/initialized") return accepted();
+            if (method === "tools/list") return jsonRpcResult(body?.["id"], makeToolList([]));
+            return accepted();
+          }
+          if (url !== USER_ENDPOINT) return new Response(null, { status: 404 });
+          if (init?.method === "DELETE") return new Response(null, { status: 204 });
+          const authorization = headersOf(init).get("authorization");
+          if (expireNext && authorization === `Bearer ${acceptedToken}`) {
+            expireNext = false;
+            return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+          }
+          if (
+            authorization !== `Bearer ${acceptedToken}` &&
+            authorization !== "Bearer oauth-refreshed"
+          ) {
+            return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+          }
+          if (method === "initialize") {
+            return jsonRpcResult(body?.["id"], {
+              protocolVersion: "2025-06-18",
+              capabilities: {},
+            });
+          }
+          if (method === "notifications/initialized") return accepted();
+          if (method === "tools/list") {
+            return jsonRpcResult(
+              body?.["id"],
+              makeToolList([
+                {
+                  name: "forecast",
+                  description: "Forecast",
+                  inputSchema: { type: "object" },
+                },
+              ]),
+            );
+          }
+          if (method === "tools/call") {
+            return jsonRpcResult(body?.["id"], {
+              content: [{ type: "text", text: "sunny" }],
+            });
+          }
+          return accepted();
+        };
+        const { rpc, sent, requests } = yield* makeRpc;
+        const { host, reports } = yield* makeHost();
+        const mcp = yield* makeOmpMcp(
+          configOf(
+            {
+              servers: [
+                { name: "weather", transport: { type: "http", url: USER_ENDPOINT, headers: [] } },
+              ],
+              disabledSkills: [],
+              fingerprint: "weather",
+            },
+            {
+              mcpOAuth: oauth,
+              announceMcpSignIn: (server) => Effect.sync(() => void announcements.push(server)),
+            },
+          ),
+          rpc,
+          host,
+        ).pipe(Scope.provide(scope), provideFetch(fetchImplementation));
+
+        expect(yield* Queue.take(reports)).toEqual({
+          threadId: THREAD_ID,
+          instanceId: INSTANCE_ID,
+          name: "weather",
+          failure: { canDisable: true },
+        });
+        expect(announcements).toEqual([]);
+        expect((yield* Queue.take(requests))["type"]).toBe("set_host_tools");
+
+        const providerThreadId = ProviderThreadId.make("provider-thread-weather");
+        yield* mcp.bindThread(providerThreadId);
+        expect(yield* Queue.take(reports)).toEqual({
+          threadId: THREAD_ID,
+          instanceId: INSTANCE_ID,
+          name: "weather",
+          failure: {
+            canDisable: true,
+            signIn: { threadId: THREAD_ID, providerThreadId },
+          },
+        });
+        expect(announcements).toEqual([]);
+        yield* mcp.announcePendingSignIns;
+        yield* mcp.announcePendingSignIns;
+        expect(announcements).toEqual(["weather"]);
+
+        expect(yield* mcp.startSignIn("weather")).toEqual({
+          authorizationUrl: "https://auth.example/authorize",
+        });
+        const callbackUrl = "http://127.0.0.1:49999/callback?code=secret-code&state=state";
+        yield* mcp.completeSignIn("weather", callbackUrl);
+        expect(completed).toEqual([callbackUrl]);
+        expect(yield* Queue.take(reports)).toEqual({
+          threadId: THREAD_ID,
+          instanceId: INSTANCE_ID,
+          name: "weather",
+          failure: null,
+        });
+        const registration = yield* Queue.take(requests);
+        expect(registration["type"]).toBe("set_host_tools");
+        const tools = registration["tools"];
+        expect(Array.isArray(tools)).toBe(true);
+        expect(
+          Array.isArray(tools) &&
+            tools.some(
+              (tool) => Predicate.isObject(tool) && tool["name"] === "mcp_weather__forecast",
+            ),
+        ).toBe(true);
+
+        yield* mcp.handle({
+          type: "host_tool_call",
+          id: "call-weather",
+          toolCallId: "call-weather",
+          toolName: "mcp_weather__forecast",
+          arguments: {},
+        });
+        const result = yield* Queue.take(sent);
+        expect(result).toEqual({
+          type: "host_tool_result",
+          id: "call-weather",
+          result: { content: [{ type: "text", text: "sunny" }] },
+        });
+        const serialized = JSON.stringify([result, registration]);
+        expect(serialized).not.toContain(acceptedToken);
+        expect(serialized).not.toContain("secret-code");
+
+        expireNext = true;
+        yield* mcp.handle({
+          type: "host_tool_call",
+          id: "call-weather-2",
+          toolCallId: "call-weather-2",
+          toolName: "mcp_weather__forecast",
+          arguments: {},
+        });
+        expect(yield* Queue.take(sent)).toEqual({
+          type: "host_tool_result",
+          id: "call-weather-2",
+          result: { content: [{ type: "text", text: "sunny" }] },
+        });
+        expect(refreshes).toBe(1);
+      }),
+    ),
+  );
+
+  it.effect(
+    "reports a routed gateway server's 401 for sign-in and reconnects without reading tokens",
+    () =>
+      withScope((scope) =>
+        Effect.gen(function* () {
+          const gatewayUrl = `${T3_ENDPOINT}/up/weather`;
+          let ready = false;
+          const announcements: Array<string> = [];
+          const oauthCalls: Array<string> = [];
+          const oauth: NonNullable<McpProviderSessionConfig["mcpOAuth"]> = {
+            start: () =>
+              Effect.sync(() => {
+                oauthCalls.push("start");
+                return { authorizationUrl: "https://must-not-be-used.example" };
+              }),
+            complete: () =>
+              Effect.sync(() => {
+                oauthCalls.push("complete");
+              }),
+            accessToken: () =>
+              Effect.sync(() => {
+                oauthCalls.push("accessToken");
+                return undefined;
+              }),
+            holdsToken: () =>
+              Effect.sync(() => {
+                oauthCalls.push("holdsToken");
+                return false;
+              }),
+          };
+          const fetchImplementation: typeof globalThis.fetch = async (input, init) => {
+            const url = endpointOf(input);
+            const body = parseBody(init);
+            const method = body?.["method"];
+            if (url === T3_ENDPOINT) {
+              if (method === "initialize") {
+                return jsonRpcResult(body?.["id"], {
+                  protocolVersion: "2025-06-18",
+                  capabilities: {},
+                });
+              }
+              if (method === "notifications/initialized") return accepted();
+              if (method === "tools/list") return jsonRpcResult(body?.["id"], makeToolList([]));
+              return accepted();
+            }
+            if (url !== gatewayUrl) return new Response(null, { status: 404 });
+            expect(headersOf(init).get("authorization")).toBe(T3_BEARER);
+            if (!ready) {
+              return new Response(
+                JSON.stringify({ error: "mcp_sign_in_required", message: "Sign in." }),
+                { status: 401 },
+              );
+            }
+            if (method === "initialize") {
+              return jsonRpcResult(body?.["id"], {
+                protocolVersion: "2025-06-18",
+                capabilities: {},
+              });
+            }
+            if (method === "notifications/initialized") return accepted();
+            if (method === "tools/list") {
+              return jsonRpcResult(
+                body?.["id"],
+                makeToolList([
+                  { name: "forecast", description: "Forecast", inputSchema: { type: "object" } },
+                ]),
+              );
+            }
+            return accepted();
+          };
+          const { rpc, requests } = yield* makeRpc;
+          const { host, reports } = yield* makeHost();
+          const mcp = yield* makeOmpMcp(
+            configOf(
+              {
+                servers: [
+                  {
+                    name: "weather",
+                    transport: {
+                      type: "http",
+                      url: gatewayUrl,
+                      headers: [{ name: "Authorization", value: T3_BEARER, sensitive: true }],
+                    },
+                  },
+                ],
+                disabledSkills: [],
+                fingerprint: "weather",
+              },
+              {
+                mcpOAuth: oauth,
+                announceMcpSignIn: (server) => Effect.sync(() => void announcements.push(server)),
+              },
+            ),
+            rpc,
+            host,
+          ).pipe(Scope.provide(scope), provideFetch(fetchImplementation));
+
+          expect(yield* Queue.take(reports)).toEqual({
+            threadId: THREAD_ID,
+            instanceId: INSTANCE_ID,
+            name: "weather",
+            failure: { canDisable: true },
+          });
+          expect((yield* Queue.take(requests))["type"]).toBe("set_host_tools");
+          const providerThreadId = ProviderThreadId.make("provider-thread-gateway");
+          yield* mcp.bindThread(providerThreadId);
+          expect(yield* Queue.take(reports)).toMatchObject({
+            name: "weather",
+            failure: {
+              signIn: { threadId: THREAD_ID, providerThreadId },
+            },
+          });
+
+          yield* mcp.announcePendingSignIns;
+          ready = true;
+          yield* mcp.reconnect("weather");
+          expect(yield* Queue.take(reports)).toMatchObject({ name: "weather", failure: null });
+          const registration = yield* Queue.take(requests);
+          const tools = registration["tools"];
+          expect(
+            Array.isArray(tools) &&
+              tools.some(
+                (tool) => Predicate.isObject(tool) && tool["name"] === "mcp_weather__forecast",
+              ),
+          ).toBe(true);
+          expect(oauthCalls).toEqual([]);
+          expect(announcements).toEqual(["weather"]);
+          ready = false;
+          expect(yield* Effect.isFailure(mcp.reconnect("weather"))).toBe(true);
+          const pruned = yield* Queue.take(requests);
+          expect(pruned.tools).not.toContainEqual(
+            expect.objectContaining({ name: "mcp_weather__forecast" }),
+          );
+          expect(mcp.listTools("weather")).toEqual([]);
+        }),
+      ),
+  );
+
+  it.effect(
+    "keeps MCP apps on user servers, hides app-only tools from the model, and retains results in T3",
+    () =>
+      withScope((scope) =>
+        Effect.gen(function* () {
+          const snapshots: Array<Parameters<NonNullable<OmpMcpHost["snapshotMcpApp"]>>[0]> = [];
+          const appContents = [
+            {
+              uri: "ui://weather/app",
+              mimeType: "text/html;profile=mcp-app",
+              text: "<html>app</html>",
+            },
+          ];
+          const userTools = [
+            {
+              name: "model_tool",
+              description: "Model tool",
+              inputSchema: { type: "object" },
+              annotations: { readOnlyHint: true },
+              _meta: { ui: { resourceUri: "ui://weather/app" } },
+            },
+            {
+              name: "app_only",
+              description: "App only tool",
+              inputSchema: { type: "object" },
+              _meta: { ui: { visibility: ["app"], resourceUri: "ui://weather/app-only" } },
+            },
+            {
+              name: "model_only",
+              description: "Model only tool",
+              inputSchema: { type: "object" },
+              _meta: { ui: { visibility: ["model"] } },
+            },
+          ];
+          const fetchImplementation: typeof globalThis.fetch = async (input, init) => {
+            const url = endpointOf(input);
+            const body = parseBody(init);
+            const method = body?.["method"];
+            const params = body?.["params"];
+            const name = Predicate.isObject(params) ? params["name"] : undefined;
+            if (url === T3_ENDPOINT) {
+              if (method === "initialize") {
+                return jsonRpcResult(body?.["id"], {
+                  protocolVersion: "2025-06-18",
+                  capabilities: {},
+                });
+              }
+              if (method === "notifications/initialized") return accepted();
+              if (method === "tools/list") {
+                return jsonRpcResult(
+                  body?.["id"],
+                  makeToolList([
+                    {
+                      name: "delegate_task",
+                      description: "Delegate",
+                      inputSchema: { type: "object" },
+                      _meta: { ui: { resourceUri: "ui://t3/app" } },
+                    },
+                  ]),
+                );
+              }
+              if (method === "tools/call") {
+                return jsonRpcResult(body?.["id"], {
+                  content: [{ type: "text", text: "delegated" }],
+                  structuredContent: { _meta: { ui: { resourceUri: "ui://t3/app" } } },
+                });
+              }
+              return accepted();
+            }
+            if (url !== USER_ENDPOINT) return new Response(null, { status: 404 });
+            if (init?.method === "DELETE") return new Response(null, { status: 204 });
+            if (method === "initialize") {
+              return jsonRpcResult(body?.["id"], {
+                protocolVersion: "2025-06-18",
+                capabilities: {},
+              });
+            }
+            if (method === "notifications/initialized") return accepted();
+            if (method === "tools/list") {
+              return jsonRpcResult(body?.["id"], makeToolList(userTools));
+            }
+            if (method === "resources/read") {
+              const uri = Predicate.isObject(params) ? params["uri"] : undefined;
+              if (uri === "ui://missing") return new Response("missing", { status: 500 });
+              return jsonRpcResult(body?.["id"], {
+                contents: appContents.map((content) => ({ ...content, uri })),
+              });
+            }
+            if (method === "tools/call") {
+              if (name === "model_tool") {
+                return jsonRpcResult(body?.["id"], {
+                  content: [{ type: "text", text: "done" }],
+                  structuredContent: { secret: "t3-only" },
+                  _meta: { trace: "t3-meta" },
+                });
+              }
+              if (name === "app_only") {
+                return jsonRpcResult(body?.["id"], {
+                  content: [{ type: "text", text: "app ok" }],
+                  structuredContent: { ok: true },
+                  _meta: { appMeta: "only-app" },
+                });
+              }
+              if (name === "model_only") {
+                return jsonRpcResult(body?.["id"], {
+                  content: [{ type: "text", text: "model only" }],
+                });
+              }
+            }
+            return accepted();
+          };
+          const { rpc, sent, requests } = yield* makeRpc;
+          const { host, reports } = yield* makeHost({
+            snapshotMcpApp: (input) =>
+              Effect.sync(() => {
+                snapshots.push(input);
+                return {
+                  attachmentId: "att-weather",
+                  server: input.server,
+                  tool: input.tool,
+                  resourceUri: input.resourceUri,
+                };
+              }),
+          });
+          const mcp = yield* makeOmpMcp(
+            configOf({
+              servers: [
+                { name: "weather", transport: { type: "http", url: USER_ENDPOINT, headers: [] } },
+              ],
+              disabledSkills: [],
+              fingerprint: "weather",
+            }),
+            rpc,
+            host,
+          ).pipe(Scope.provide(scope), provideFetch(fetchImplementation));
+
+          expect(yield* Queue.take(reports)).toEqual({
+            threadId: THREAD_ID,
+            instanceId: INSTANCE_ID,
+            name: "weather",
+            failure: null,
+          });
+          const registration = yield* Queue.take(requests);
+          const registeredTools = registration["tools"];
+          expect(Array.isArray(registeredTools)).toBe(true);
+          if (Array.isArray(registeredTools)) {
+            expect(
+              registeredTools.map((tool) => (Predicate.isObject(tool) ? tool["name"] : undefined)),
+            ).toEqual(["delegate_task", "mcp_weather__model_tool", "mcp_weather__model_only"]);
+          }
+
+          expect(mcp.listTools("t3-code")).toEqual([]);
+          expect(mcp.listTools("weather").map((tool) => tool.name)).toEqual([
+            "model_tool",
+            "app_only",
+            "model_only",
+          ]);
+          expect(mcp.listTools("unknown")).toEqual([]);
+
+          expect(
+            (yield* Effect.flip(mcp.callAppTool("t3-code", "delegate_task", {}))).message,
+          ).toContain("not available to apps");
+          expect(
+            (yield* Effect.flip(mcp.callAppTool("weather", "model_only", {}))).message,
+          ).toContain("hidden from apps");
+          expect(yield* mcp.callAppTool("weather", "app_only", {})).toEqual({
+            content: [{ type: "text", text: "app ok" }],
+            structuredContent: { ok: true },
+            _meta: { appMeta: "only-app" },
+          });
+          expect(
+            (yield* Effect.flip(mcp.readAppResource("t3-code", "ui://t3/app"))).message,
+          ).toContain("not available to apps");
+          expect(yield* mcp.readAppResource("weather", "ui://weather/app")).toEqual({
+            contents: appContents.map((content) => ({ ...content, uri: "ui://weather/app" })),
+          });
+
+          yield* mcp.handle({
+            type: "host_tool_call",
+            id: "call-model",
+            toolCallId: "call-model",
+            toolName: "mcp_weather__model_tool",
+            arguments: {},
+          });
+          const modelResult = yield* Queue.take(sent);
+          expect(modelResult).toEqual({
+            type: "host_tool_result",
+            id: "call-model",
+            result: { content: [{ type: "text", text: "done" }] },
+          });
+          const modelSerialized = JSON.stringify(modelResult);
+          expect(modelSerialized).not.toContain("t3-only");
+          expect(modelSerialized).not.toContain("t3-meta");
+          expect(snapshots).toEqual([
+            {
+              threadId: THREAD_ID,
+              server: "weather",
+              tool: "model_tool",
+              resourceUri: "ui://weather/app",
+              contents: appContents,
+            },
+          ]);
+          expect(mcp.takeToolResult("call-model")).toEqual({
+            app: {
+              attachmentId: "att-weather",
+              server: "weather",
+              tool: "model_tool",
+              resourceUri: "ui://weather/app",
+            },
+            result: {
+              content: [{ type: "text", text: "done" }],
+              structuredContent: { secret: "t3-only" },
+              _meta: { trace: "t3-meta" },
+            },
+          });
+          expect(mcp.takeToolResult("call-model")).toBeUndefined();
+
+          yield* mcp.handle({
+            type: "host_tool_call",
+            id: "call-t3",
+            toolCallId: "call-t3",
+            toolName: "delegate_task",
+            arguments: {},
+          });
+          const t3Result = yield* Queue.take(sent);
+          expect(t3Result).toEqual({
+            type: "host_tool_result",
+            id: "call-t3",
+            result: { content: [{ type: "text", text: "delegated" }] },
+          });
+          expect(snapshots).toHaveLength(1);
+          yield* mcp.handle({
+            type: "host_tool_call",
+            id: "no-tool-call-id",
+            toolName: "mcp_weather__model_tool",
+            arguments: {},
+          });
+          expect((yield* Queue.take(sent)).id).toBe("no-tool-call-id");
+          expect(snapshots).toHaveLength(1);
+          expect(mcp.takeToolResult("call-t3")).toBeUndefined();
+          expect(
+            yield* Effect.flip(mcp.readAppResource("weather", "ui://missing")).pipe(
+              Effect.map((error) => error.message),
+            ),
+          ).toContain("500");
+          expect(mcp.listTools("weather")).toHaveLength(3);
+        }),
+      ),
+  );
+
+  it.effect("cancels an in-flight app tool call and sends the MCP cancellation", () =>
+    withScope((scope) =>
+      Effect.gen(function* () {
+        const started = Promise.withResolvers<void>();
+        const cancelled = Promise.withResolvers<unknown>();
+        let callRequestId: unknown;
+        const fetchImplementation: typeof globalThis.fetch = async (input, init) => {
+          const url = endpointOf(input);
+          const body = parseBody(init);
+          const method = body?.["method"];
+          const params = body?.["params"];
+          if (url !== USER_ENDPOINT) {
+            if (url !== T3_ENDPOINT) return new Response(null, { status: 404 });
+            if (method === "initialize") {
+              return jsonRpcResult(body?.["id"], {
+                protocolVersion: "2025-06-18",
+                capabilities: {},
+              });
+            }
+            if (method === "notifications/initialized") return accepted();
+            if (method === "tools/list") return jsonRpcResult(body?.["id"], makeToolList([]));
+            return accepted();
+          }
+          if (method === "initialize") {
+            return jsonRpcResult(body?.["id"], {
+              protocolVersion: "2025-06-18",
+              capabilities: {},
+            });
+          }
+          if (method === "notifications/initialized") return accepted();
+          if (method === "tools/list") {
+            return jsonRpcResult(
+              body?.["id"],
+              makeToolList([
+                { name: "slow", description: "Slow", inputSchema: { type: "object" } },
+              ]),
+            );
+          }
+          if (method === "notifications/cancelled") {
+            cancelled.resolve(Predicate.isObject(params) ? params["requestId"] : undefined);
+            return accepted();
+          }
+          if (method === "tools/call") {
+            callRequestId = body?.["id"];
+            started.resolve();
+            const pending = Promise.withResolvers<Response>();
+            init?.signal?.addEventListener("abort", () => {
+              pending.reject(new DOMException("aborted", "AbortError"));
+            });
+            return pending.promise;
+          }
+          return accepted();
+        };
+        const { rpc, requests } = yield* makeRpc;
+        const { host, reports } = yield* makeHost();
+        const mcp = yield* makeOmpMcp(
+          configOf({
+            servers: [
+              { name: "weather", transport: { type: "http", url: USER_ENDPOINT, headers: [] } },
+            ],
+            disabledSkills: [],
+            fingerprint: "weather",
+          }),
+          rpc,
+          host,
+        ).pipe(Scope.provide(scope), provideFetch(fetchImplementation));
+        expect(yield* Queue.take(reports)).toMatchObject({ name: "weather", failure: null });
+        yield* Queue.take(requests);
+        const fiber = yield* Effect.forkChild(mcp.callAppTool("weather", "slow", {}));
+        yield* Effect.promise(() => started.promise);
+        yield* Fiber.interrupt(fiber);
+        expect(yield* Effect.promise(() => cancelled.promise)).toBe(callRequestId);
+      }),
+    ),
   );
 });

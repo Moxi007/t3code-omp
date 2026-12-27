@@ -311,6 +311,8 @@ describe("provider installation routing", () => {
     { kind: "codex", config: { setupMode: "existing" }, expected: "vendor-start:codex" },
     { kind: "codex", config: { setupMode: "managed" }, expected: "codex-start" },
     { kind: "antigravity", config: {}, expected: "vendor-start:antigravity" },
+    { kind: "ohMyPi", config: {}, expected: "vendor-start:ohMyPi" },
+    { kind: "ohMyPi", config: { binaryPath: "omp" }, expected: "vendor-start:ohMyPi" },
     // Settings' Update and Reinstall keep maintaining a managed runtime that is already there.
     { kind: "antigravity", config: {}, managedRuntime: true, expected: "start" },
     // A runtime the running vendor install's fallback just made does not take the request over.
@@ -344,6 +346,9 @@ describe("provider installation routing", () => {
           harness.vendorStarts[0]?.fallback !== undefined,
           expected === "vendor-start:antigravity",
         );
+        if (expected === "vendor-start:ohMyPi") {
+          assert.include(harness.vendorStarts[0]?.existingTargetPath ?? "", "omp");
+        }
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -361,6 +366,7 @@ describe("provider installation routing", () => {
   it.effect.each([
     { kind: "claudeAgent", binaryPath: "/opt/claude/bin/claude" },
     { kind: "codex", binaryPath: "~/bin/codex" },
+    { kind: "ohMyPi", binaryPath: "~/bin/omp" },
   ])("refuses to install $kind over a custom executable", ({ kind, binaryPath }) =>
     Effect.gen(function* () {
       const id = ProviderInstanceId.make(kind);

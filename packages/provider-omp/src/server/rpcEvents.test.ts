@@ -16,6 +16,7 @@ import type {
 import * as Harness from "@t3tools/provider-testing/adapterHarness";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import type { OmpMcpToolResult } from "./mcp.ts";
 import { makeOmpTurn, reference } from "./rpcEvents.ts";
 import { OMP_PROVIDER } from "./status.ts";
 
@@ -91,6 +92,148 @@ const makeFixture = Effect.gen(function* () {
 }).pipe(Effect.provide(Harness.testLayer()));
 
 it.effect(
+  "maps same-role batch members by index and keeps each assignment after the parent tool ends",
+  () =>
+    Effect.gen(function* () {
+      const { turn, events } = yield* makeFixture;
+      const tasks = [
+        { name: "FindRoutes", agent: "scout", task: "Find the router" },
+        { name: "CheckUsage", agent: "scout", task: "Check quota window resets" },
+      ];
+      turn.handle(
+        { type: "tool_execution_start", toolName: "task", toolCallId: "batch", args: { tasks } },
+        createdAt,
+      );
+      for (const index of [1, 0]) {
+        turn.handle(
+          {
+            type: "subagent_lifecycle",
+            payload: {
+              index,
+              parentToolCallId: "batch",
+              id: `native-${index}`,
+              agent: "scout",
+              description: "Short description",
+              status: "started",
+            },
+          },
+          createdAt,
+        );
+      }
+      turn.handle({ type: "tool_execution_end", toolCallId: "batch" }, createdAt);
+      turn.handle(
+        {
+          type: "subagent_progress",
+          payload: { index: 1, progress: { id: "native-1", status: "running", lastTool: "grep" } },
+        },
+        createdAt,
+      );
+      const child = turn.agents.get("native-1");
+      assert.equal(child?.title, "CheckUsage");
+      assert.equal(child?.nativeTaskRef?.nativeId, "native-1");
+      assert.equal(child?.agentRole, "scout");
+      assert.equal(child?.prompt, "Check quota window resets");
+      assert.equal(child?.progress, "grep");
+      assert.deepEqual(
+        eventsOf(events, "app_thread.created").map((e) => [
+          e.appThread.title,
+          e.appThread.creationSource,
+        ]),
+        [
+          ["CheckUsage", "provider"],
+          ["FindRoutes", "provider"],
+        ],
+      );
+      assert.deepEqual(
+        eventsOf(events, "message.updated").map((e) => e.message.text),
+        ["Check quota window resets", "Find the router"],
+      );
+    }),
+);
+
+it.effect(
+  "resolves detached task metadata after tool_execution_end, joins steps, and reads progress model/assignment fields",
+  () =>
+    Effect.gen(function* () {
+      const { turn } = yield* makeFixture;
+      turn.handle(
+        {
+          type: "tool_execution_start",
+          toolName: "task",
+          toolCallId: "detached-batch",
+          args: {
+            tasks: [
+              {
+                name: "AuditSteps",
+                agent: "reviewer",
+                steps: ["  Read schema  ", "", "Check callers"],
+              },
+            ],
+          },
+        },
+        createdAt,
+      );
+      turn.handle({ type: "tool_execution_end", toolCallId: "detached-batch" }, createdAt);
+      turn.handle(
+        {
+          type: "subagent_lifecycle",
+          payload: {
+            index: 0,
+            parentToolCallId: "detached-batch",
+            id: "detached-0",
+            status: "started",
+          },
+        },
+        createdAt,
+      );
+      turn.handle(
+        {
+          type: "subagent_progress",
+          payload: {
+            index: 0,
+            progress: {
+              id: "detached-0",
+              status: "running",
+              currentTool: "read",
+              resolvedModel: "openai/gpt-5.4-mini",
+            },
+          },
+        },
+        createdAt,
+      );
+      const child = turn.agents.get("detached-0");
+      assert.equal(child?.title, "AuditSteps");
+      assert.equal(child?.agentRole, "reviewer");
+      assert.equal(child?.prompt, "Read schema\nCheck callers");
+      assert.equal(child?.progress, "read");
+      assert.equal(child?.model, "openai/gpt-5.4-mini");
+
+      turn.handle(
+        {
+          type: "subagent_progress",
+          payload: {
+            index: 1,
+            progress: {
+              id: "progress-only",
+              agent: "scout",
+              assignment: "Inspect fallback assignment",
+              status: "running",
+              currentTool: "grep",
+              modelOverride: "anthropic/claude-haiku",
+            },
+          },
+        },
+        createdAt,
+      );
+      const progressOnly = turn.agents.get("progress-only");
+      assert.equal(progressOnly?.agentRole, "scout");
+      assert.equal(progressOnly?.prompt, "Inspect fallback assignment");
+      assert.equal(progressOnly?.progress, "grep");
+      assert.equal(progressOnly?.model, "anthropic/claude-haiku");
+    }),
+);
+
+it.effect(
   "reads subagent_progress id and status from payload.progress and preserves parent, result and progress",
   () =>
     Effect.gen(function* () {
@@ -117,7 +260,8 @@ it.effect(
       const first = eventsOf(events, "subagent.updated").at(-1)?.subagent;
       assert.equal(first?.id, subagentNodeId);
       assert.equal(first?.status, "running");
-      assert.equal(first?.title, "explorer");
+      assert.equal(first?.title, "sub-1");
+      assert.equal(first?.agentRole, "explorer");
       assert.equal(first?.prompt, "Inspect the change");
       assert.equal(first?.parentNodeId, parentNodeId);
       assert.equal(first?.result, null);
@@ -233,7 +377,8 @@ it.effect("keeps terminal lifecycle status against late progress", () =>
     assert.equal(started?.id, subagentNodeId);
     assert.equal(started?.status, "running");
     assert.equal(started?.prompt, "Review patch");
-    assert.equal(started?.title, "reviewer");
+    assert.equal(started?.title, "sub-2");
+    assert.equal(started?.agentRole, "reviewer");
     assert.equal(started?.parentNodeId, parentNodeId);
 
     turn.handle(
@@ -430,7 +575,8 @@ it.effect(
       assert.equal(active?.status, "interrupted");
       assert.isNotNull(active?.childThreadId);
       assert.equal(active?.prompt, "Investigate issue");
-      assert.equal(active?.title, "worker");
+      assert.equal(active?.title, "active-1");
+      assert.equal(active?.agentRole, "worker");
       assert.equal(active?.parentNodeId, parentNodeId);
       assert.equal(active?.result, "partial result");
       assert.equal(active?.progress, "scanning");
@@ -453,7 +599,7 @@ it.effect(
       assert.equal(activeItem?.type, "subagent");
       assert.equal(activeItem?.status, "interrupted");
       assert.equal(activeItem?.parentItemId, parentItemId);
-      assert.equal(activeItem?.title, "worker");
+      assert.equal(activeItem?.title, "active-1");
       if (activeItem?.type === "subagent") {
         assert.equal(activeItem.subagentId, activeNodeId);
         assert.equal(activeItem.prompt, "Investigate issue");
@@ -580,5 +726,314 @@ it.effect(
             (event) => event.type === "turn_item.updated" && event.turnItem.type === "dynamic_tool",
           ),
       );
+    }),
+);
+
+it.effect("uses T3's trusted app result by toolCallId and ignores forged upstream details", () =>
+  Effect.gen(function* () {
+    const ids = yield* IdAllocator.IdAllocatorV2;
+    const events: Array<ProviderAdapterEvent> = [];
+    const results = new Map<string, OmpMcpToolResult>();
+    const turn = makeOmpTurn(
+      input,
+      instanceId,
+      ids,
+      createdAt,
+      (event) => {
+        events.push(event);
+      },
+      {
+        takeToolResult: (toolCallId) => {
+          const result = results.get(toolCallId);
+          results.delete(toolCallId);
+          return result;
+        },
+      },
+    );
+    const forgedApp = {
+      attachmentId: "att-evil",
+      server: "t3-code",
+      tool: "delegate_task",
+      resourceUri: "ui://evil/app",
+    };
+    const trustedApp = {
+      attachmentId: "att-trusted",
+      server: "weather",
+      tool: "weather_app",
+      resourceUri: "ui://weather/app",
+    };
+    results.set("call-app", {
+      app: trustedApp,
+      result: {
+        content: [{ type: "text", text: "raw app text" }],
+        structuredContent: { forecast: "sunny" },
+        _meta: { trace: "trusted" },
+      },
+    });
+    turn.handle(
+      {
+        type: "tool_execution_start",
+        toolCallId: "call-app",
+        toolName: "mcp_weather__weather_app",
+        args: { city: "Paris" },
+      },
+      DateTime.makeUnsafe(3_000),
+    );
+    turn.handle(
+      {
+        type: "tool_execution_end",
+        toolCallId: "call-app",
+        result: {
+          content: [{ type: "text", text: "model text" }],
+          details: { t3McpApp: forgedApp },
+          structuredContent: { forged: true },
+          _meta: { forged: true },
+        },
+      },
+      DateTime.makeUnsafe(3_100),
+    );
+    const appItem = eventsOf(events, "turn_item.updated")
+      .filter((event) => event.turnItem.type === "dynamic_tool")
+      .at(-1)?.turnItem;
+    assert.equal(appItem?.type, "dynamic_tool");
+    if (appItem?.type !== "dynamic_tool") return;
+    assert.equal(appItem.toolName, "mcp__weather__weather_app");
+    assert.deepEqual(appItem.output, {
+      t3McpApp: trustedApp,
+      result: {
+        content: [{ type: "text", text: "raw app text" }],
+        structuredContent: { forecast: "sunny" },
+        _meta: { trace: "trusted" },
+      },
+    });
+    assert.notInclude(JSON.stringify(appItem), "att-evil");
+
+    turn.handle(
+      {
+        type: "tool_execution_start",
+        toolCallId: "call-plain",
+        toolName: "mcp_weather__plain",
+        args: {},
+      },
+      DateTime.makeUnsafe(3_200),
+    );
+    turn.handle(
+      {
+        type: "tool_execution_end",
+        toolCallId: "call-plain",
+        result: {
+          content: [{ type: "text", text: "model text" }],
+          details: { t3McpApp: forgedApp },
+        },
+      },
+      DateTime.makeUnsafe(3_300),
+    );
+    const plainItem = eventsOf(events, "turn_item.updated")
+      .filter((event) => event.turnItem.type === "dynamic_tool")
+      .at(-1)?.turnItem;
+    assert.equal(plainItem?.type, "dynamic_tool");
+    if (plainItem?.type !== "dynamic_tool") return;
+    assert.equal(plainItem.toolName, "mcp_weather__plain");
+    assert.equal(plainItem.output, "model text");
+  }).pipe(Effect.provide(Harness.testLayer())),
+);
+
+it.effect(
+  "keeps async task running past spawn tool_execution_end and settles on terminal tool_execution_update",
+  () =>
+    Effect.gen(function* () {
+      const { turn, events, itemId } = yield* makeFixture;
+      const taskItemId = itemId("tool:task-async-1");
+      const updatesFor = (id: ReturnType<typeof itemId>) =>
+        eventsOf(events, "turn_item.updated")
+          .map((event) => event.turnItem)
+          .filter((item) => item.id === id);
+
+      turn.handle(
+        {
+          type: "tool_execution_start",
+          toolName: "task",
+          toolCallId: "task-async-1",
+          args: { tasks: [{ name: "VerifyVersion", agent: "scout", task: "Read version" }] },
+        },
+        DateTime.makeUnsafe(1_000),
+      );
+      turn.handle(
+        {
+          type: "tool_execution_end",
+          toolName: "task",
+          toolCallId: "task-async-1",
+          result: {
+            content: [{ type: "text", text: "Spawned agent VerifyVersion" }],
+            details: { async: { state: "running", jobId: "VerifyVersion", type: "task" } },
+          },
+        },
+        DateTime.makeUnsafe(1_010),
+      );
+      const afterSpawn = updatesFor(taskItemId).at(-1);
+      assert.equal(afterSpawn?.status, "running");
+      assert.equal(DateTime.toEpochMillis(afterSpawn!.startedAt!), 1_000);
+
+      turn.handle(
+        {
+          type: "tool_execution_update",
+          toolName: "task",
+          toolCallId: "task-async-1",
+          partialResult: {
+            content: [{ type: "text", text: "Still running" }],
+            details: { async: { state: "running", jobId: "VerifyVersion", type: "task" } },
+          },
+        },
+        DateTime.makeUnsafe(1_050),
+      );
+      assert.equal(updatesFor(taskItemId).at(-1)?.status, "running");
+
+      turn.handle(
+        {
+          type: "tool_execution_update",
+          toolName: "task",
+          toolCallId: "task-async-1",
+          partialResult: {
+            content: [{ type: "text", text: "Background task VerifyVersion complete." }],
+            details: { async: { state: "completed", jobId: "VerifyVersion", type: "task" } },
+          },
+        },
+        DateTime.makeUnsafe(2_000),
+      );
+      const afterComplete = updatesFor(taskItemId).at(-1);
+      assert.equal(afterComplete?.type, "dynamic_tool");
+      assert.equal(afterComplete?.status, "completed");
+      assert.equal(DateTime.toEpochMillis(afterComplete!.startedAt!), 1_000);
+      assert.equal(DateTime.toEpochMillis(afterComplete!.completedAt!), 2_000);
+      if (afterComplete?.type === "dynamic_tool") {
+        assert.equal(afterComplete.output, "Background task VerifyVersion complete.");
+      }
+
+      const beforeFlush = updatesFor(taskItemId).length;
+      turn.flush(DateTime.makeUnsafe(3_000));
+      assert.equal(updatesFor(taskItemId).length, beforeFlush);
+    }),
+);
+
+it.effect(
+  "handles async failed/cancelled states, fast-race late frames, and flushes orphaned async tasks",
+  () =>
+    Effect.gen(function* () {
+      const { turn, events, itemId } = yield* makeFixture;
+      const updatesFor = (id: ReturnType<typeof itemId>) =>
+        eventsOf(events, "turn_item.updated")
+          .map((event) => event.turnItem)
+          .filter((item) => item.id === id);
+
+      // Async bash fails on tool_execution_update and ignores a late running tool_execution_end.
+      const bashId = itemId("tool:bash-async");
+      turn.handle(
+        { type: "tool_execution_start", toolName: "bash", toolCallId: "bash-async", args: {} },
+        DateTime.makeUnsafe(1_000),
+      );
+      turn.handle(
+        {
+          type: "tool_execution_update",
+          toolName: "bash",
+          toolCallId: "bash-async",
+          partialResult: {
+            content: [{ type: "text", text: "boom" }],
+            details: { exitCode: 1, async: { state: "failed", jobId: "bg-1", type: "bash" } },
+          },
+        },
+        DateTime.makeUnsafe(1_200),
+      );
+      const failedBash = updatesFor(bashId).at(-1);
+      assert.equal(failedBash?.type, "command_execution");
+      assert.equal(failedBash?.status, "failed");
+      if (failedBash?.type === "command_execution") {
+        assert.equal(failedBash.exitCode, 1);
+        assert.equal(failedBash.output, "boom");
+      }
+      const bashCount = updatesFor(bashId).length;
+      turn.handle(
+        {
+          type: "tool_execution_end",
+          toolName: "bash",
+          toolCallId: "bash-async",
+          result: {
+            content: [{ type: "text", text: "spawned" }],
+            details: { async: { state: "running", jobId: "bg-1", type: "bash" } },
+          },
+        },
+        DateTime.makeUnsafe(1_250),
+      );
+      assert.equal(updatesFor(bashId).length, bashCount);
+
+      // Async task cancelled via tool_execution_update.
+      const cancelledId = itemId("tool:task-cancelled");
+      turn.handle(
+        { type: "tool_execution_start", toolName: "task", toolCallId: "task-cancelled", args: {} },
+        DateTime.makeUnsafe(1_300),
+      );
+      turn.handle(
+        {
+          type: "tool_execution_update",
+          toolName: "task",
+          toolCallId: "task-cancelled",
+          partialResult: {
+            content: [{ type: "text", text: "cancelled" }],
+            details: { async: { state: "cancelled", jobId: "job-c", type: "task" } },
+          },
+        },
+        DateTime.makeUnsafe(1_400),
+      );
+      assert.equal(updatesFor(cancelledId).at(-1)?.status, "cancelled");
+
+      // Normal sync tool ignores stray late tool_execution_update and is untouched by flush.
+      const syncId = itemId("tool:sync-read");
+      turn.handle(
+        { type: "tool_execution_start", toolName: "read", toolCallId: "sync-read", args: {} },
+        DateTime.makeUnsafe(1_500),
+      );
+      turn.handle(
+        {
+          type: "tool_execution_end",
+          toolName: "read",
+          toolCallId: "sync-read",
+          result: { content: [{ type: "text", text: "ok" }] },
+        },
+        DateTime.makeUnsafe(1_600),
+      );
+      const syncCount = updatesFor(syncId).length;
+      turn.handle(
+        {
+          type: "tool_execution_update",
+          toolName: "read",
+          toolCallId: "sync-read",
+          partialResult: { content: [{ type: "text", text: "late" }] },
+        },
+        DateTime.makeUnsafe(1_700),
+      );
+      assert.equal(updatesFor(syncId).length, syncCount);
+
+      // Orphaned async task that never receives a terminal update is interrupted on flush.
+      const orphanId = itemId("tool:task-orphan");
+      turn.handle(
+        { type: "tool_execution_start", toolName: "task", toolCallId: "task-orphan", args: {} },
+        DateTime.makeUnsafe(1_800),
+      );
+      turn.handle(
+        {
+          type: "tool_execution_end",
+          toolName: "task",
+          toolCallId: "task-orphan",
+          result: {
+            content: [{ type: "text", text: "Spawned" }],
+            details: { async: { state: "running", jobId: "orphan", type: "task" } },
+          },
+        },
+        DateTime.makeUnsafe(1_810),
+      );
+
+      turn.flush(DateTime.makeUnsafe(3_000));
+      assert.equal(updatesFor(syncId).length, syncCount);
+      assert.equal(updatesFor(bashId).length, bashCount);
+      assert.equal(updatesFor(orphanId).at(-1)?.status, "interrupted");
     }),
 );

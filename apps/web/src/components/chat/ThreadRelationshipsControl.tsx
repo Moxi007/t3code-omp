@@ -658,6 +658,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
           providerInstanceId: subagent.providerInstanceId,
           origin: subagent.origin,
           modelSelection: subagent.modelSelection,
+          prompt: subagent.prompt,
         },
       ],
     ),
@@ -1038,6 +1039,8 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
         driver={providerDriver}
         elapsed={<AgentElapsed environmentId={props.environmentId} agent={agent} />}
         status={parked ? "waiting" : agent.status}
+        agentRole={agent.role ?? undefined}
+        prompt={agent.prompt}
         result={agent.result}
         progress={agent.progress}
         parentThread={currentThread ?? undefined}
@@ -1057,13 +1060,21 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
           fallbackIcon={RelationshipIcon}
           status={rowStatus}
         />
-        <span className="min-w-0 flex-1">
+        <span className="flex min-w-0 flex-1 items-center gap-1.5">
           <span
-            className="block truncate text-left text-sm font-medium leading-4 text-foreground/85"
+            className="min-w-0 truncate text-left text-sm font-medium leading-4 text-foreground/85"
             dir={textDirection(threadTitle)}
           >
             {threadTitle}
           </span>
+          {agent?.role && agent.role !== threadTitle ? (
+            <span
+              dir="auto"
+              className="max-w-1/3 shrink-0 truncate rounded bg-muted px-1 text-2xs text-muted-foreground"
+            >
+              {agent.role}
+            </span>
+          ) : null}
         </span>
         {agent ? null : (
           <ArrowRightIcon className="size-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />

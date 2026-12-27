@@ -65,6 +65,8 @@ import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrat
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import {
   type OrchestrationV2Command,
+  type OrchestrationV2OmpComposerRequest,
+  type OrchestrationV2OmpComposerResult,
   type OrchestrationV2SearchThreadInput,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2GetArchivedShellSnapshotInput,
@@ -76,6 +78,7 @@ import {
   OrchestrationV2DispatchCommandError,
   OrchestrationV2GetShellSnapshotError,
   OrchestrationV2GetThreadProjectionError,
+  OrchestrationV2OmpComposerError,
   OrchestrationV2ThreadLaunchError,
 } from "@t3tools/contracts/orchestrationV2";
 import type { DiscoveredLocalServerList } from "@t3tools/contracts/preview";
@@ -160,6 +163,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -387,6 +391,7 @@ import { requestUrl } from "./requestUrl.ts";
 
 const CONFIG_DISCOVERY_TIMEOUT = Duration.seconds(5);
 const isProviderUploadFeedbackError = Schema.is(ProviderUploadFeedbackError);
+const isOmpComposerError = Schema.is(OrchestrationV2OmpComposerError);
 const isOrchestratorThreadAlreadyExistsError = Schema.is(
   Orchestrator.OrchestratorThreadAlreadyExistsError,
 );
@@ -2253,6 +2258,76 @@ export const resolveSearchThreadInput = Effect.fn("ws.orchestrationV2.resolveSea
   },
 );
 
+export const handleOmpComposerRequest =
+  /* Request instrumentation already owns the span; keep this helper in that context. */
+  Effect.fnUntraced(
+    function* (input: OrchestrationV2OmpComposerRequest) {
+      // No draft text is stored or logged here: only the live session sees it.
+      const quietResult = (): OrchestrationV2OmpComposerResult =>
+        input.type === "predict_word"
+          ? { suffix: null }
+          : input.type === "predict_word_feedback"
+            ? {}
+            : { loop: null };
+      const isThreadNotFoundError = (error: unknown): boolean =>
+        (Predicate.hasProperty(error, "_tag") &&
+          error._tag === "ProjectionStoreThreadNotFoundError") ||
+        (Predicate.hasProperty(error, "cause") &&
+          Predicate.hasProperty(error.cause, "_tag") &&
+          error.cause._tag === "ProjectionStoreThreadNotFoundError");
+      const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+      const providerSessionsV2 = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const serverSettings = yield* ServerSettings.ServerSettingsService;
+      const projection = yield* threadManagement
+        .getThreadRecords(input.threadId, ["providerThreads"])
+        .pipe(Effect.catchIf(isThreadNotFoundError, () => Effect.succeed(null)));
+      if (projection === null || projection.thread.deletedAt !== null) {
+        return quietResult();
+      }
+      const providerThread =
+        projection.providerThreads.find(
+          (candidate) => candidate.id === projection.thread.activeProviderThreadId,
+        ) ?? projection.providerThreads.at(-1);
+      const providerSessionId = providerThread?.providerSessionId ?? null;
+      // Only the thread's own live OMP session in the requested instance is touched;
+      // no other instance is probed and no session is opened or resumed.
+      if (
+        providerThread === undefined ||
+        providerSessionId === null ||
+        providerThread.driver !== "ohMyPi" ||
+        providerThread.providerInstanceId !== input.instanceId
+      ) {
+        return quietResult();
+      }
+      const runtime = Option.getOrNull(
+        yield* providerSessionsV2.get(providerSessionId, { touchActivity: false }),
+      );
+      if (
+        runtime === null ||
+        runtime.instanceId !== input.instanceId ||
+        runtime.ompComposer === undefined
+      ) {
+        return quietResult();
+      }
+      if (input.type === "predict_word" || input.type === "predict_word_feedback") {
+        const settings = yield* serverSettings.getSettings;
+        if (!settings.promptSuggestionsEnabled) return quietResult();
+      }
+      return yield* runtime.ompComposer(input);
+    },
+    (effect, input) =>
+      effect.pipe(
+        Effect.mapError((cause) =>
+          isOmpComposerError(cause)
+            ? cause
+            : new OrchestrationV2OmpComposerError({
+                threadId: input.threadId,
+                cause,
+              }),
+        ),
+      ),
+  );
+
 export const refreshGitStatus = (
   vcsStatusBroadcaster: Pick<VcsStatusBroadcaster.VcsStatusBroadcaster["Service"], "refreshStatus">,
   cwd: string,
@@ -3603,59 +3678,87 @@ const layerWsRpc = (
             ? effect
             : Effect.fail(rpcAuthorizationError(requiredScope));
 
+        const providerConfigWorkspace = Effect.fn("ws.acpRegistry.providerWorkspace")(function* (
+          projectId: typeof AcpRegistryListProvidersInput.Type.projectId,
+          instance: { readonly driverKind: ProviderDriverKind },
+        ) {
+          const project =
+            projectId === undefined ? undefined : yield* acpRegistrySessions.project(projectId);
+          if (
+            project === undefined &&
+            instance.driverKind === ProviderDriverKind.make("acpRegistry")
+          )
+            return yield* new AcpRegistryOperationError({
+              reason: "project_not_found",
+              message: "A project is required to configure ACP providers.",
+            });
+          return project?.workspaceRoot ?? "";
+        });
+
         const listAcpRegistryProviders = Effect.fn("ws.acpRegistry.listProviders")(function* (
           input: AcpRegistryListProvidersInput,
         ) {
-          const project = yield* acpRegistrySessions.project(input.projectId);
           const { instance, manager } = yield* acpRegistrySessions.sessionManager(input.instanceId);
           const snapshot = yield* instance.snapshot.getSnapshot;
           if (snapshot.configurableProviders !== true) {
             return yield* new AcpRegistryOperationError({
               reason: "providers_unsupported",
-              message: "The ACP agent does not advertise provider configuration.",
+              message: "This provider does not support provider configuration.",
             });
           }
-          return yield* manager.listProviders(project.workspaceRoot);
+          const workspaceRoot = yield* providerConfigWorkspace(input.projectId, instance);
+          return yield* manager.listProviders(workspaceRoot);
         });
 
         const setAcpRegistryProvider = Effect.fn("ws.acpRegistry.setProvider")(function* (
           input: AcpRegistrySetProviderInput,
         ) {
-          const project = yield* acpRegistrySessions.project(input.projectId);
-          const { manager } = yield* acpRegistrySessions.sessionManager(input.instanceId);
+          const { instance, manager } = yield* acpRegistrySessions.sessionManager(input.instanceId);
+          const workspaceRoot = yield* providerConfigWorkspace(input.projectId, instance);
           if (input.headers !== undefined && Object.keys(input.headers).length > 32) {
             return yield* new AcpRegistryOperationError({
               reason: "provider_configuration_failed",
-              message: "ACP provider configuration accepts at most 32 headers.",
+              message: "Provider configuration accepts at most 32 headers.",
             });
           }
-          const listed = yield* manager.listProviders(project.workspaceRoot);
+          const listed = yield* manager.listProviders(workspaceRoot);
           const provider = listed.providers.find(
             (candidate) => candidate.providerId === input.providerId,
           );
-          if (provider === undefined || !provider.supported.includes(input.apiType)) {
+          // Native providers (Oh My Pi models.yml) let users define new custom providers;
+          // ACP agents only configure providers they already advertise.
+          if (
+            provider === undefined
+              ? instance.driverKind !== ProviderDriverKind.make("ohMyPi")
+              : !provider.supported.includes(input.apiType)
+          ) {
             return yield* new AcpRegistryOperationError({
               reason: "provider_configuration_failed",
               message: `Provider ${input.providerId} does not support ${input.apiType}.`,
             });
           }
-          yield* providerSessionManager.closeInstance(input.instanceId).pipe(
+          const closeSessions = providerSessionManager.closeInstance(input.instanceId).pipe(
             Effect.mapError(
               (cause) =>
                 new AcpRegistryOperationError({
                   reason: "provider_configuration_failed",
-                  message: "Could not stop live sessions before updating the ACP provider.",
+                  message: "Could not close live sessions for the provider update.",
                   cause,
                 }),
             ),
           );
+          if (instance.driverKind !== "ohMyPi") yield* closeSessions;
           yield* manager.setProvider({
-            cwd: project.workspaceRoot,
+            cwd: workspaceRoot,
             providerId: input.providerId,
             apiType: input.apiType,
             baseUrl: input.baseUrl,
             ...(input.headers === undefined ? {} : { headers: input.headers }),
+            ...(instance.driverKind === "ohMyPi" && input.apiKey !== undefined
+              ? { apiKey: input.apiKey }
+              : {}),
           });
+          if (instance.driverKind === "ohMyPi") yield* closeSessions;
           yield* providerRegistry.refreshInstance(input.instanceId);
           return { configured: true } as const;
         });
@@ -3663,9 +3766,9 @@ const layerWsRpc = (
         const disableAcpRegistryProvider = Effect.fn("ws.acpRegistry.disableProvider")(function* (
           input: AcpRegistryDisableProviderInput,
         ) {
-          const project = yield* acpRegistrySessions.project(input.projectId);
-          const { manager } = yield* acpRegistrySessions.sessionManager(input.instanceId);
-          const listed = yield* manager.listProviders(project.workspaceRoot);
+          const { instance, manager } = yield* acpRegistrySessions.sessionManager(input.instanceId);
+          const workspaceRoot = yield* providerConfigWorkspace(input.projectId, instance);
+          const listed = yield* manager.listProviders(workspaceRoot);
           const provider = listed.providers.find(
             (candidate) => candidate.providerId === input.providerId,
           );
@@ -3674,24 +3777,26 @@ const layerWsRpc = (
               reason: "provider_configuration_failed",
               message:
                 provider === undefined
-                  ? `Provider ${input.providerId} was not advertised by the ACP agent.`
+                  ? `Provider ${input.providerId} was not found for this provider instance.`
                   : `Provider ${input.providerId} is required and cannot be disabled.`,
             });
           }
-          yield* providerSessionManager.closeInstance(input.instanceId).pipe(
+          const closeSessions = providerSessionManager.closeInstance(input.instanceId).pipe(
             Effect.mapError(
               (cause) =>
                 new AcpRegistryOperationError({
                   reason: "provider_configuration_failed",
-                  message: "Could not stop live sessions before disabling the ACP provider.",
+                  message: "Could not close live sessions for the disabled provider.",
                   cause,
                 }),
             ),
           );
+          if (instance.driverKind !== "ohMyPi") yield* closeSessions;
           yield* manager.disableProvider({
-            cwd: project.workspaceRoot,
+            cwd: workspaceRoot,
             providerId: input.providerId,
           });
+          if (instance.driverKind === "ohMyPi") yield* closeSessions;
           yield* providerRegistry.refreshInstance(input.instanceId);
           return { disabled: true } as const;
         });
@@ -4037,6 +4142,7 @@ const layerWsRpc = (
             ),
           [ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion]: (input) =>
             providerSessionManager.subscribePromptSuggestion(input.threadId),
+          [ORCHESTRATION_V2_WS_METHODS.ompComposer]: handleOmpComposerRequest,
           [WS_METHODS.workflowsSubscribe]: (input) =>
             input.changes === true ? workflows.watch : Workflows.wholeLists(workflows.watch),
           [WS_METHODS.workflowsCounts]: (_input) => workflows.counts,

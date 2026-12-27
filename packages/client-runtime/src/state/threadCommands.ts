@@ -5,7 +5,10 @@ import {
   type EnvironmentId,
 } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { OrchestrationV2ShellSnapshot } from "@t3tools/contracts/orchestrationV2";
+import {
+  ORCHESTRATION_V2_WS_METHODS,
+  type OrchestrationV2ShellSnapshot,
+} from "@t3tools/contracts/orchestrationV2";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -352,6 +355,19 @@ export function createThreadEnvironmentAtoms<R, E>(
       }),
       (input) => input.threadId,
     ),
+    // Composer prediction and loop checks ride outside the thread queue: a slow draft request
+    // must not delay sending, and a newer prediction or status check supersedes its own kind.
+    ompComposer: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:commands:thread:omp-composer",
+      tag: ORCHESTRATION_V2_WS_METHODS.ompComposer,
+      concurrency: {
+        mode: "latest",
+        key: ({ environmentId, input }) =>
+          `omp-composer:${environmentId}:${input.threadId}:${
+            input.type === "predict_word" ? "predict" : input.type
+          }`,
+      },
+    }),
     // Outside the thread's queue: finishing can wait on the agent, and messages must not.
     mcpSignInStart: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:commands:thread:mcp-sign-in-start",

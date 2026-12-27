@@ -41,6 +41,7 @@ import * as FiberSet from "effect/FiberSet";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -68,12 +69,15 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import {
   EMPTY_MCP_PROVIDER_SESSION_TOOLS,
   type McpProviderSessionConfig,
+  type McpProviderSessionOAuth,
   type McpProviderSessionTools,
 } from "@t3tools/provider-core/server/mcpSession";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isNetworkPath } from "@t3tools/shared/path";
 import * as CommandRelay from "../mcp/CommandRelay.ts";
+import * as McpClientOAuth from "../mcp/McpClientOAuth.ts";
 import * as McpGateway from "../mcp/McpGateway.ts";
+import { announceSignIn } from "../mcp/McpSignInNotices.ts";
 import { agentTools, resolveAgentTools } from "../mcp/resolveAgentTools.ts";
 import {
   environmentReferenceNames,
@@ -847,9 +851,57 @@ export const layerWithOptions = (
         (mcpCredentialReservations.get(mcpReservationKey(threadId, mcpCredentialId)) ?? 0) > 0;
       const mcpGateway = yield* Effect.serviceOption(McpGateway.McpGateway);
       const commandRelay = yield* Effect.serviceOption(CommandRelay.CommandRelay);
+      const mcpClientOAuth = yield* Effect.serviceOption(McpClientOAuth.McpClientOAuth);
       const mcpGatewayEnabled =
         Option.isSome(serverSettings) &&
         managedCapabilityDenial(serverSettings.value.managedPolicy, "mcpGateway") === undefined;
+      // When the gateway serves this session it alone injects tokens. Only a session the
+      // gateway does not serve (policy off, or no gateway in this runtime) gets the agent-owned
+      // OAuth client, so an adapter can never read a gateway token or bypass its policy.
+      const mcpOwnOAuth =
+        (!mcpGatewayEnabled || Option.isNone(mcpGateway)) && Option.isSome(mcpClientOAuth)
+          ? {
+              start: (server: Parameters<McpProviderSessionOAuth["start"]>[0]) =>
+                mcpClientOAuth.value.start(server).pipe(
+                  Effect.mapError((error) => ({
+                    detail: error.detail,
+                    ...(error.untrusted === true ? { untrusted: true } : {}),
+                  })),
+                ),
+              complete: (
+                server: Parameters<McpProviderSessionOAuth["complete"]>[0],
+                callbackUrl: string,
+              ) =>
+                mcpClientOAuth.value
+                  .complete(server, callbackUrl)
+                  .pipe(Effect.mapError((error) => ({ detail: error.detail }))),
+              accessToken: (
+                server: Parameters<McpProviderSessionOAuth["accessToken"]>[0],
+                refused?: string,
+              ) => mcpClientOAuth.value.accessToken(server, refused),
+              holdsToken: (server: Parameters<McpProviderSessionOAuth["holdsToken"]>[0]) =>
+                mcpClientOAuth.value.holdsToken(server),
+            }
+          : undefined;
+      const announceMcpSignIn = (threadId: ThreadId, server: string) =>
+        announceSignIn(
+          {
+            projections: projectionStore,
+            eventSink,
+            ids: idAllocator,
+            settings: serverSettings,
+          },
+          threadId,
+          server,
+        ).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("mcp-sign-in.notice-failed", {
+              threadId,
+              server,
+              cause: Predicate.hasProperty(cause, "_tag") ? cause._tag : "unknown",
+            }),
+          ),
+        );
       const routeThroughGateway = Effect.fn("ProviderSessionManagerV2.routeThroughGateway")(
         function* (credential: McpProviderSessionConfig, tools: McpProviderSessionTools) {
           if (Option.isNone(mcpGateway)) return tools;
@@ -866,7 +918,11 @@ export const layerWithOptions = (
       );
       const mcpPrepareLock = yield* KeyedLock.make<ThreadId>();
       const gatewayHooks = (threadId: ThreadId, fingerprint: string | undefined) => {
-        if (Option.isNone(mcpGateway)) return {};
+        const signInHooks = {
+          ...(mcpOwnOAuth === undefined ? {} : { mcpOAuth: mcpOwnOAuth }),
+          announceMcpSignIn: (server: string) => announceMcpSignIn(threadId, server),
+        };
+        if (Option.isNone(mcpGateway)) return signInHooks;
         const refreshGatewayTools = Effect.fn("ProviderSessionManagerV2.refreshGatewayTools")(
           function* (
             thread: OrchestrationV2AppThread,
@@ -899,6 +955,7 @@ export const layerWithOptions = (
           ...(mcpGatewayEnabled && Option.isSome(commandRelay)
             ? { relayCommands: commandRelay.value.relay }
             : {}),
+          ...signInHooks,
         };
       };
       /** Serialize prepares per thread so concurrent rotations cannot revoke each other's credentials. */

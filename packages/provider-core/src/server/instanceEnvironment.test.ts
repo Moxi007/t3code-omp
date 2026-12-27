@@ -205,9 +205,19 @@ describe("withVendorCliInstallPath", () => {
       home: "/srv/work",
       expected: "/usr/bin:/srv/work/.local/bin",
     },
-  ])("puts vendor CLI install folders on PATH: $label", ({ path, home, expected }) =>
+    {
+      label: "uses PI_INSTALL_DIR for Oh My Pi",
+      path: "/usr/bin",
+      extraEnv: { PI_INSTALL_DIR: "/srv/omp" },
+      expected: "/usr/bin:/home/ada/.local/bin:/srv/omp",
+    },
+  ])("puts vendor CLI install folders on PATH: $label", ({ path, home, extraEnv, expected }) =>
     Effect.gen(function* () {
-      const env = home === undefined ? { PATH: path } : { PATH: path, HOME: home };
+      const env = {
+        PATH: path,
+        ...(home === undefined ? {} : { HOME: home }),
+        ...extraEnv,
+      };
       expect((yield* withVendorCliInstallPath(env)).PATH).toBe(expected);
       // No PATH means the platform default; adding one would hide it.
       expect(yield* withVendorCliInstallPath({})).toEqual({});
@@ -226,7 +236,7 @@ describe("withVendorCliInstallPath", () => {
           LOCALAPPDATA: "D:\\Local",
         }),
       ).toEqual({
-        Path: "C:\\Windows;c:\\users\\ada\\.local\\bin;D:\\Local\\Programs\\OpenAI\\Codex\\bin;D:\\Local\\agy\\bin",
+        Path: "C:\\Windows;c:\\users\\ada\\.local\\bin;D:\\Local\\Programs\\OpenAI\\Codex\\bin;D:\\Local\\agy\\bin;D:\\Local\\omp",
         USERPROFILE: "C:\\Users\\ada",
         LOCALAPPDATA: "D:\\Local",
       });

@@ -7,6 +7,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import { makeOmpProviders } from "./providers.ts";
 import { ompAgentDirectory } from "./usage.ts";
 
 const decodeHeader = Schema.decodeUnknownOption(
@@ -33,16 +34,18 @@ export const makeOmpSessions = Effect.fn("Omp.sessions")(function* (
   environment: NodeJS.ProcessEnv,
   options?: {
     readonly logout?: (() => Effect.Effect<void, AcpRegistryOperationError>) | undefined;
+    readonly onChanged?: Effect.Effect<void> | undefined;
   },
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const agent = yield* ompAgentDirectory(environment);
+  const providers = yield* makeOmpProviders(environment);
   const home = environment.HOME || environment.USERPROFILE || (yield* HostProcess.HomeDirectory);
   const temp = environment.TMPDIR || environment.TEMP || environment.TMP || "/tmp";
   const canonical = (dir: string) =>
     fs.realPath(dir).pipe(Effect.orElseSucceed(() => path.resolve(dir)));
-  const unsupported = (reason: "logout_unsupported" | "providers_unsupported") =>
+  const unsupported = (reason: "logout_unsupported") =>
     Effect.fail(
       new AcpRegistryOperationError({
         reason,
@@ -226,8 +229,10 @@ export const makeOmpSessions = Effect.fn("Omp.sessions")(function* (
       }
     }),
     logout: () => (options?.logout ? options.logout() : unsupported("logout_unsupported")),
-    listProviders: () => unsupported("providers_unsupported"),
-    setProvider: () => unsupported("providers_unsupported"),
-    disableProvider: () => unsupported("providers_unsupported"),
+    listProviders: (cwd) => providers.listProviders(cwd),
+    setProvider: (input) =>
+      providers.setProvider(input).pipe(Effect.tap(() => options?.onChanged ?? Effect.void)),
+    disableProvider: (input) =>
+      providers.disableProvider(input).pipe(Effect.tap(() => options?.onChanged ?? Effect.void)),
   } satisfies NonNullable<ProviderInstance["acpSessionManagement"]>;
 });

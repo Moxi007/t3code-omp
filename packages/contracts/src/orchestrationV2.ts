@@ -1207,6 +1207,7 @@ export const OrchestrationV2Subagent = Schema.Struct({
   /** The remote run that answered this task, even if other sends joined that run. */
   remoteResultRunId: Schema.optional(RunId),
   nativeTaskRef: Schema.NullOr(OrchestrationV2ProviderRef),
+  agentRole: Schema.optional(TrimmedNonEmptyString),
   prompt: Schema.String,
   title: Schema.NullOr(Schema.String),
   model: Schema.NullOr(Schema.String),
@@ -2515,6 +2516,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       providerInstanceId: ProviderInstanceId,
       childThreadId: Schema.NullOr(ThreadId),
       remoteChild: Schema.optional(OrchestrationV2RemoteTaskChild),
+      agentRole: Schema.optional(TrimmedNonEmptyString),
       prompt: Schema.String,
       progress: Schema.optional(Schema.String),
       result: Schema.NullOr(Schema.String),
@@ -4569,7 +4571,83 @@ export type OrchestrationV2InternalCommand = typeof OrchestrationV2InternalComma
 
 export type OrchestrationV2ServerCommand = OrchestrationV2Command | OrchestrationV2InternalCommand;
 
+/** Iteration or time budget of an OMP `/loop`, as OMP reports it on `get_state.loop.limit`. */
+export const OrchestrationV2OmpLoopLimit = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("iterations"),
+    initial: PositiveInt,
+    remaining: NonNegativeInt,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("duration"),
+    durationMs: NonNegativeInt,
+    deadlineMs: Schema.Number,
+  }),
+]);
+export type OrchestrationV2OmpLoopLimit = typeof OrchestrationV2OmpLoopLimit.Type;
+
+/** `--while` / `--until` continue-condition of an OMP `/loop`. */
+export const OrchestrationV2OmpLoopCondition = Schema.Struct({
+  command: Schema.String,
+  until: Schema.Boolean,
+});
+export type OrchestrationV2OmpLoopCondition = typeof OrchestrationV2OmpLoopCondition.Type;
+
+/** OMP `/loop` state, as reported on `get_state.loop`; the prompt text stays on the provider. */
+export const OrchestrationV2OmpLoop = Schema.Struct({
+  state: Schema.Literals(["waiting", "running", "paused"]),
+  limit: Schema.optionalKey(OrchestrationV2OmpLoopLimit),
+  condition: Schema.optionalKey(OrchestrationV2OmpLoopCondition),
+});
+export type OrchestrationV2OmpLoop = typeof OrchestrationV2OmpLoop.Type;
+
+/** One OMP composer request for a thread; `text` is the unpersisted draft. */
+export const OrchestrationV2OmpComposerRequest = Schema.Union([
+  Schema.Struct({
+    threadId: ThreadId,
+    instanceId: ProviderInstanceId,
+    type: Schema.Literal("predict_word"),
+    text: Schema.String,
+    cursor: NonNegativeInt,
+  }),
+  Schema.Struct({
+    threadId: ThreadId,
+    instanceId: ProviderInstanceId,
+    type: Schema.Literal("predict_word_feedback"),
+    text: Schema.String,
+    cursor: NonNegativeInt,
+    suggestion: Schema.String,
+    accepted: Schema.Boolean,
+  }),
+  Schema.Struct({
+    threadId: ThreadId,
+    instanceId: ProviderInstanceId,
+    type: Schema.Literal("loop_status"),
+  }),
+  Schema.Struct({
+    threadId: ThreadId,
+    instanceId: ProviderInstanceId,
+    type: Schema.Literal("loop_stop"),
+  }),
+]);
+export type OrchestrationV2OmpComposerRequest = typeof OrchestrationV2OmpComposerRequest.Type;
+
+export const OrchestrationV2OmpComposerResult = Schema.Struct({
+  suffix: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  loop: Schema.optionalKey(Schema.NullOr(OrchestrationV2OmpLoop)),
+});
+export type OrchestrationV2OmpComposerResult = typeof OrchestrationV2OmpComposerResult.Type;
+
+export class OrchestrationV2OmpComposerError extends Schema.TaggedError<OrchestrationV2OmpComposerError>()(
+  "OrchestrationV2OmpComposerError",
+  {
+    threadId: ThreadId,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
+
 export const ORCHESTRATION_V2_WS_METHODS = {
+  ompComposer: "orchestration.ompComposer",
   dispatchCommand: "orchestration.dispatchCommand",
   getTurnDiff: "orchestration.getTurnDiff",
   getFullThreadDiff: "orchestration.getFullThreadDiff",

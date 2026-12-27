@@ -12,7 +12,8 @@ import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import { parseOmpDialog, type OmpDialog } from "./dialogs.ts";
+import { approvalToolName, parseOmpDialog, type OmpDialog } from "./dialogs.ts";
+import { permitsToolOnce } from "./common.ts";
 import type { OmpPlanning } from "./planning.ts";
 import type { Frame, OmpRpc } from "./rpc.ts";
 import { reference, type OmpTurn } from "./rpcEvents.ts";
@@ -133,6 +134,32 @@ export function makeOmpRequests(
       nativeRequestId: id,
       ...(turn ? { providerTurnId: turn.turn.id } : {}),
     });
+    // OMP offers a session scope only for mode prompts. Explicit user/tool rules,
+    // restricted folders, plan review and safety checks do not carry this option.
+    if (
+      turn &&
+      !turn.interrupted &&
+      dialog.kind === "approval" &&
+      !dialog.isPlanApproval &&
+      frame.method === "select" &&
+      frame.approval === true &&
+      typeof frame.toolCallId === "string" &&
+      Array.isArray(frame.options) &&
+      permitsToolOnce(turn.input.runtimePolicy, dialog.requestKind === "file-change")
+    ) {
+      const toolName = turn.toolName(frame.toolCallId) ?? approvalToolName(dialog.title);
+      if (
+        toolName &&
+        frame.options.includes(`Approve ${toolName} for this session`) &&
+        (turn.input.runtimePolicy.runtimeMode === "full-access" ||
+          toolName === "edit" ||
+          toolName === "write" ||
+          toolName === "ast_edit")
+      ) {
+        yield* rpc.send(dialog.respond({ requestId, decision: "accept" }));
+        return;
+      }
+    }
     const nodeId = ids.derive.approvalNode({ requestId });
     const providerTurnId = turn?.turn.id ?? null;
     const ref = reference(id);
@@ -184,6 +211,7 @@ export function makeOmpRequests(
             title: dialog.title,
             requestKind: dialog.requestKind,
             prompt: dialog.title,
+            ...(dialog.options === undefined ? {} : { options: dialog.options }),
           }
         : {
             ...base,

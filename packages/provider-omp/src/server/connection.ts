@@ -19,9 +19,9 @@ import * as Equal from "effect/Equal";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 import type { OmpSettings } from "../settings.ts";
-import { approvalFlag, isUnsupportedOmpCommand } from "./common.ts";
+import { isUnsupportedOmpCommand, ompLaunchApprovalMode } from "./common.ts";
 import { openOmpRpc } from "./rpc.ts";
-import { makeOmpMcp } from "./mcp.ts";
+import { makeOmpMcp, type OmpMcpHost } from "./mcp.ts";
 import { OMP_PROVIDER, type OmpCommands } from "./status.ts";
 import { modelSelector, stringField } from "./generation.ts";
 
@@ -43,6 +43,7 @@ export const launchOmp = Effect.fn("Omp.launch")(function* (
   policy: Adapter.ProviderAdapterRuntimePolicy,
   session: McpProviderSessionConfig | undefined,
   mcpSessions: McpProviderSessions["Service"],
+  snapshotApp?: OmpMcpHost["snapshotMcpApp"],
 ) {
   const { threadId } = open;
   const scope = yield* Effect.scope;
@@ -58,7 +59,11 @@ export const launchOmp = Effect.fn("Omp.launch")(function* (
   const env = withAgentDeviceEnvironment(environment, config);
   const disabled = new Set(session?.tools?.disabledSkills);
   // Without --cwd, OMP silently moves a home-directory workspace to /tmp.
-  const args = ["--mode", "rpc-ui", "--cwd", cwd, approvalFlag(policy)];
+  // Unrestricted full-access uses --approval-mode=yolo (covering preludes, runTool, and background
+  // callbacks while keeping user rules, restrictions, plans, and safety checks); restricted modes
+  // stay on always-ask.
+  const launchApprovalMode = ompLaunchApprovalMode(policy);
+  const args = ["--mode", "rpc-ui", "--cwd", cwd, `--approval-mode=${launchApprovalMode}`];
   // OMP has an allow-list but no per-process server deny-list. When T3 manages exclusions,
   // mount only the host's enabled servers. A random scope cannot match a workspace entry.
   if (session?.tools?.disabledAgentMcpServers?.length)
@@ -77,8 +82,10 @@ export const launchOmp = Effect.fn("Omp.launch")(function* (
     policy.interactionMode === "plan"
       ? "Investigate using read-only actions. Return an implementation plan without making changes."
       : "",
-    ...(config ? t3CodeOrchestrationSections(false) : []),
-    config ? "Use tool_search to discover deferred T3 tools and tool_call to invoke them." : "",
+    ...(config ? t3CodeOrchestrationSections() : []),
+    config
+      ? "Your native subagent tool is `task`. Give each child a descriptive name. Use `delegate_task` for background work. Use tool_search to discover deferred T3 tools and tool_call to invoke them."
+      : "",
     config?.browserToolsAvailable ? T3_CODE_BROWSER_TOOL_INSTRUCTIONS : "",
     config?.agentDeviceEnvironment ? T3_CODE_DEVICE_TOOL_INSTRUCTIONS : "",
   ]
@@ -135,7 +142,9 @@ export const launchOmp = Effect.fn("Omp.launch")(function* (
   const mcp = yield* makeOmpMcp(config, rpc, {
     cwd,
     environment: env,
+    threadId,
     reportStartup: mcpSessions.reportStartup,
+    ...(snapshotApp === undefined ? {} : { snapshotMcpApp: snapshotApp }),
   });
   const state = yield* rpc.request({ type: "get_state" });
   const sessionId = stringField(state, "sessionId");
@@ -149,8 +158,10 @@ export const launchOmp = Effect.fn("Omp.launch")(function* (
     tools: McpProviderSessionConfig | undefined,
   ) {
     return (
+      ompLaunchApprovalMode(next) === launchApprovalMode &&
       Equal.equals(launchPolicy, {
         ...next,
+        runtimeMode: launchPolicy.runtimeMode,
         environment: Adapter.runtimePolicyEnvironmentKey(next),
       }) &&
       tools?.providerSessionId === session?.providerSessionId &&

@@ -354,6 +354,96 @@ function SubagentRowLayout(props: {
   );
 }
 
+export function SubagentPanelRow(props: {
+  readonly rowId?: string;
+  readonly depth: number;
+  readonly avatar: ReactNode;
+  readonly title: string;
+  readonly role?: string | undefined;
+  readonly prompt?: string | undefined;
+  readonly result?: string | null | undefined;
+  readonly active: boolean;
+  readonly failed: boolean;
+  readonly modelLabel: string | null;
+  readonly branchLabel: string | null;
+  readonly preview: string | null;
+  readonly titleBadgeExtra?: ReactNode;
+  readonly trailing?: ReactNode;
+  readonly updatedAt?: string | null;
+  readonly triggerProps?: Record<string, unknown> | null;
+  readonly tooltip?: ReactNode;
+  readonly endAccessory?: ReactNode;
+  readonly actions?: ReactNode;
+}) {
+  const role = props.role?.trim() || undefined;
+  const assignment =
+    role && (props.active || !props.result?.trim())
+      ? formatCompactPreview(props.prompt?.slice(0, 500))
+      : null;
+  const showAssignment = Boolean(assignment && assignment !== props.title);
+  return (
+    <SubagentRowLayout
+      {...(props.rowId !== undefined ? { rowId: props.rowId } : {})}
+      depth={props.depth}
+      avatar={props.avatar}
+      title={props.title}
+      titleBadge={
+        <>
+          {role && role !== props.title ? (
+            <span
+              dir="auto"
+              className="max-w-1/3 shrink-0 truncate rounded bg-muted px-1 text-2xs text-muted-foreground"
+            >
+              {role}
+            </span>
+          ) : null}
+          {props.titleBadgeExtra}
+        </>
+      }
+      trailing={props.trailing}
+      meta={
+        props.modelLabel || props.branchLabel || props.preview || showAssignment ? (
+          <>
+            {showAssignment ? (
+              <span dir="auto" className="min-w-0 flex-1 truncate">
+                {assignment}
+              </span>
+            ) : null}
+            {props.modelLabel ? (
+              <span className={showAssignment ? "max-w-1/3 truncate" : "shrink-0"}>
+                {props.modelLabel}
+              </span>
+            ) : null}
+            {props.branchLabel ? (
+              <span className="inline-flex min-w-0 max-w-28 shrink-0 items-center gap-0.5 font-mono">
+                <GitBranchIcon aria-hidden className="size-2.5 shrink-0" />
+                <MiddleTruncate value={props.branchLabel} showTitle={false} />
+              </span>
+            ) : null}
+            {props.preview ? (
+              <span
+                className={cn(
+                  showAssignment ? "max-w-1/4 shrink-0 truncate" : "min-w-0 flex-1 truncate",
+                  props.failed ? "text-destructive/90" : "text-muted-foreground/85",
+                )}
+              >
+                {showAssignment || props.modelLabel || props.branchLabel
+                  ? `· ${props.preview}`
+                  : props.preview}
+              </span>
+            ) : null}
+          </>
+        ) : null
+      }
+      updatedAt={props.updatedAt ?? null}
+      triggerProps={props.triggerProps ?? null}
+      tooltip={props.tooltip}
+      endAccessory={props.endAccessory}
+      actions={props.actions}
+    />
+  );
+}
+
 function RemoteSubagentRow(props: {
   readonly row: ThreadSubagentOverviewRow;
   readonly subagent: OrchestrationV2Subagent & {
@@ -647,7 +737,7 @@ function SubagentRowItem(props: {
 
   return (
     <div role="listitem">
-      <SubagentRowLayout
+      <SubagentPanelRow
         rowId={childThreadId ?? row.key}
         depth={depth}
         avatar={
@@ -670,7 +760,15 @@ function SubagentRowItem(props: {
           )
         }
         title={title}
-        titleBadge={
+        role={subagent?.agentRole}
+        prompt={subagent?.prompt}
+        result={subagent?.result}
+        active={active}
+        failed={failed}
+        modelLabel={modelLabel}
+        branchLabel={branchLabel}
+        preview={preview}
+        titleBadgeExtra={
           <>
             {openDot(childThreadId)}
             {row.childCount > 0 ? (
@@ -689,29 +787,6 @@ function SubagentRowItem(props: {
             attention={attention}
             timing={timing}
           />
-        }
-        meta={
-          modelLabel || branchLabel || preview ? (
-            <>
-              {modelLabel ? <span className="shrink-0">{modelLabel}</span> : null}
-              {branchLabel ? (
-                <span className="inline-flex min-w-0 max-w-28 shrink-0 items-center gap-0.5 font-mono">
-                  <GitBranchIcon aria-hidden className="size-2.5 shrink-0" />
-                  <MiddleTruncate value={branchLabel} showTitle={false} />
-                </span>
-              ) : null}
-              {preview ? (
-                <span
-                  className={cn(
-                    "min-w-0 flex-1 truncate",
-                    failed ? "text-destructive/90" : "text-muted-foreground/85",
-                  )}
-                >
-                  {modelLabel || branchLabel ? `· ${preview}` : preview}
-                </span>
-              ) : null}
-            </>
-          ) : null
         }
         updatedAt={!active && row.updatedAt ? DateTime.formatIso(row.updatedAt) : null}
         triggerProps={openTrigger(childThreadId)}
@@ -733,6 +808,8 @@ function SubagentRowItem(props: {
                   ) : null
                 }
                 status={shownStatus}
+                agentRole={subagent.agentRole}
+                prompt={subagent.prompt}
                 result={subagent.result}
                 progress={subagent.progress}
                 parentThread={ctx.currentThread ?? undefined}
