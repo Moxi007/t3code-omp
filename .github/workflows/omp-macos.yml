@@ -120,6 +120,19 @@ jobs:
           done
           key_path="$RUNNER_TEMP/AuthKey.p8"
           (umask 077 && printf '%s' "$APPLE_API_KEY" > "$key_path")
+      - name: Export T3 Connect public configuration
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in T3CODE_CLERK_PUBLISHABLE_KEY T3CODE_CLERK_JWT_TEMPLATE T3CODE_CLERK_CLI_OAUTH_CLIENT_ID T3CODE_RELAY_URL; do
+            value="$(sed -n "s/^${name}=//p" .env.example | head -n 1)"
+            if [[ ! "$value" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
+              echo "::error::$name is missing or malformed in .env.example" >&2
+              exit 1
+            fi
+            echo "${name}=${value}" >> "$GITHUB_ENV"
+          done
       - name: Package the signed and notarized desktop app
         working-directory: source
         shell: bash
